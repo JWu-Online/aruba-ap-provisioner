@@ -2,7 +2,7 @@
 """
 Fake lab for testing the provisioner without real hardware.
 
-  Switch : 127.0.0.1:2222  user sw / pass sw   (prompt "lab-sw#")
+  Switch : SSH 127.0.0.1:2222 or telnet 127.0.0.1:2323, user sw / pass sw
   AP 1   : 127.0.0.11:2200 on port Gi1/0/1  serial shown in LLDP
   AP 2   : 127.0.0.12:2200 on port Gi1/0/2  serial NOT in LLDP (enter by hand)
 
@@ -203,11 +203,82 @@ class AP(Device):
             ch.send("% Invalid input detected\r\n")
 
 
+class TelnetConn:
+    """Minimal telnet side for the fake switch: drops IAC sequences, offers server echo."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        sock.sendall(bytes([255, 251, 1, 255, 251, 3]))  # IAC WILL ECHO, IAC WILL SGA
+
+    def send(self, text):
+        self.sock.sendall(text.encode())
+
+    def recv(self, n):
+        while True:
+            b = self.sock.recv(1)
+            if not b:
+                return b""
+            if b[0] == 255:
+                c = self.sock.recv(1)
+                if c and c[0] in (251, 252, 253, 254):
+                    self.sock.recv(1)
+                continue
+            if b in (b"\x00", b"\n"):  # client sends CR LF; treat CR as end of line
+                continue
+            return b
+
+
+class TelnetSwitch(Switch):
+    """Same fake switch, reachable by telnet on 127.0.0.1:2323 (user sw / pass sw)."""
+
+    def __init__(self, aps):
+        self.aps, self.name = aps, "lab-sw (telnet)"
+        threading.Thread(target=self.listen_telnet, daemon=True).start()
+
+    def listen_telnet(self):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 2323))
+        s.listen(5)
+        while True:
+            c, _ = s.accept()
+            threading.Thread(target=self.serve_telnet, args=(c,), daemon=True).start()
+
+    def serve_telnet(self, sock):
+        ch = TelnetConn(sock)
+        try:
+            ch.send("\r\nUser Access Verification\r\n\r\nUsername: ")
+            user = self.readline(ch).strip()
+            ch.send("Password: ")
+            pw = self.readline_hidden(ch).strip()
+            if not self.check(user, pw):
+                ch.send("\r\n% Authentication failed\r\n")
+                return
+            self.session(ch)
+        except Exception:
+            pass
+        finally:
+            sock.close()
+
+    def readline_hidden(self, ch):
+        buf = ""
+        while True:
+            d = ch.recv(1)
+            if not d:
+                raise EOFError
+            c = d.decode(errors="ignore")
+            if c in "\r\n":
+                ch.send("\r\n")
+                return buf
+            buf += c
+
+
 if __name__ == "__main__":
     aps = [AP("127.0.0.11", "Gi1/0/1", "f0:5c:19:aa:00:01", "CNK1AA0001", True),
            AP("127.0.0.12", "Gi1/0/2", "f0:5c:19:aa:00:02", "CNK1AA0002", False)]
     Switch(aps)
-    print("Fake lab running. Switch 127.0.0.1:2222 (sw/sw). APs on .11 and .12 port 2200. Ctrl+C to stop.")
+    TelnetSwitch(aps)
+    print("Fake lab running. Switch SSH 127.0.0.1:2222 / telnet 127.0.0.1:2323 (sw/sw). APs on .11 and .12 port 2200. Ctrl+C to stop.")
     while True:
         time.sleep(5)
         for ap in aps:

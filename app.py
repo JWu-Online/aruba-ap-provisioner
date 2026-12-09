@@ -42,7 +42,8 @@ STATIC = os.path.join(BASE, "static")
 DEFAULT_SETTINGS = {
     # switch
     "switch_host": "",
-    "switch_ssh_port": 22,
+    "switch_protocol": "telnet",
+    "switch_ssh_port": 23,
     "switch_user": "",
     "switch_pre_commands": "no page\nterminal length 0",
     "lldp_command": "show lldp neighbors detail",
@@ -162,6 +163,9 @@ class Shell:
         self.ch.settimeout(0.0)
         self.wait_prompt(30)
 
+    def _send(self, text):
+        self.ch.send(text)
+
     def _closed(self):
         return self.ch.closed or self.ch.eof_received or not self.t.is_active()
 
@@ -187,7 +191,7 @@ class Shell:
                 last = time.time()
                 clean = ANSI.sub("", buf)
                 if MORE.search(clean[-60:]):
-                    self.ch.send(" ")
+                    self._send(" ")
                 continue
             if self._closed():
                 raise StepError("session closed during login")
@@ -195,14 +199,14 @@ class Shell:
             if time.time() - last > 0.5 and self._at_prompt(clean):
                 return
             if not nudged and time.time() - start > 5:
-                self.ch.send("\n")
+                self._send("\n")
                 nudged = True
             time.sleep(0.05)
         raise StepError("no CLI prompt after login")
 
     def run(self, cmd, timeout=60):
         """Send one command. Returns (output, closed). Pages and answers y/n prompts."""
-        self.ch.send(cmd + "\n")
+        self._send(cmd + "\n")
         buf, start, last, answered_at = "", time.time(), time.time(), -1
         while True:
             d = self._read()
@@ -211,10 +215,10 @@ class Shell:
                 last = time.time()
                 clean = ANSI.sub("", buf).replace("\r", "")
                 if MORE.search(clean[-60:]):
-                    self.ch.send(" ")
+                    self._send(" ")
                 elif CONFIRM.search(clean[-160:]) and len(clean) > answered_at:
                     word = "yes" if re.search(r"yes/no", clean[-160:], re.I) else "y"
-                    self.ch.send(word + "\n")
+                    self._send(word + "\n")
                     answered_at = len(clean) + 1
                 continue
             clean = ANSI.sub("", buf).replace("\r", "")
@@ -242,6 +246,131 @@ class Shell:
             pass
         try:
             self.t.close()
+        except Exception:
+            pass
+
+
+IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
+OPT_ECHO, OPT_SGA = 1, 3
+LOGIN_USER = re.compile(r"(user\s*name|username|login|user)\s*:\s*$", re.I)
+LOGIN_PASS = re.compile(r"password\s*:\s*$", re.I)
+LOGIN_BAD = re.compile(r"(incorrect|invalid|fail|denied|bad password|authentication error)", re.I)
+
+
+class TelnetShell(Shell):
+    """Same interface as Shell, over plain telnet (Python 3.13+ has no telnetlib)."""
+
+    def __init__(self, host, port, user, password, timeout=20):
+        self.host = host
+        self.sock = socket.create_connection((host, int(port)), timeout=timeout)
+        self.sock.setblocking(False)
+        self._eof = False
+        self._pending = b""
+        self._login(user, password, timeout)
+        self.wait_prompt(30)
+
+    def _send(self, text):
+        try:
+            data = text.replace(chr(13) + chr(10), chr(10)).replace(chr(10), chr(13) + chr(10))
+            self.sock.sendall(data.encode('utf-8', 'replace'))
+        except OSError:
+            self._eof = True
+
+    def _closed(self):
+        return self._eof
+
+    def _negotiate(self, cmd, opt):
+        if cmd == WILL:   # let the switch echo and suppress go-ahead, refuse the rest
+            reply = DO if opt in (OPT_ECHO, OPT_SGA) else DONT
+        elif cmd == DO:
+            reply = WILL if opt == OPT_SGA else WONT
+        else:
+            return
+        try:
+            self.sock.sendall(bytes([IAC, reply, opt]))
+        except OSError:
+            self._eof = True
+
+    def _read(self):
+        try:
+            data = self.sock.recv(65535)
+        except (BlockingIOError, InterruptedError):
+            return ""
+        except OSError:
+            self._eof = True
+            return ""
+        if not data:
+            self._eof = True
+            return ""
+        buf, out, i = self._pending + data, bytearray(), 0
+        self._pending = b""
+        while i < len(buf):
+            b = buf[i]
+            if b != IAC:
+                if b != 0:
+                    out.append(b)
+                i += 1
+                continue
+            if i + 1 >= len(buf):
+                self._pending = buf[i:]
+                break
+            c = buf[i + 1]
+            if c == IAC:
+                out.append(IAC)
+                i += 2
+            elif c in (DO, DONT, WILL, WONT):
+                if i + 2 >= len(buf):
+                    self._pending = buf[i:]
+                    break
+                self._negotiate(c, buf[i + 2])
+                i += 3
+            elif c == SB:
+                end = buf.find(bytes([IAC, SE]), i + 2)
+                if end < 0:
+                    self._pending = buf[i:]
+                    break
+                i = end + 2
+            else:
+                i += 2
+        return out.decode("utf-8", "replace")
+
+    def _login(self, user, password, timeout):
+        buf, start, sent_user, sent_pw, last = "", time.time(), False, False, time.time()
+        while time.time() - start < timeout:
+            d = self._read()
+            if d:
+                buf += d
+                last = time.time()
+                clean = ANSI.sub("", buf).replace("\r", "")
+                tail = clean[-200:]
+                if MORE.search(tail[-60:]):
+                    self._send("\r\n")
+                    buf = ""
+                elif LOGIN_PASS.search(tail):
+                    if sent_pw:
+                        raise AuthFailed("switch rejected the telnet password")
+                    self._send(password + "\r\n")
+                    sent_pw, buf = True, ""
+                elif LOGIN_USER.search(tail):
+                    if sent_user and sent_pw:
+                        raise AuthFailed("switch rejected the telnet login")
+                    self._send(user + "\r\n")
+                    sent_user, buf = True, ""
+                continue
+            if self._eof:
+                raise AuthFailed("switch rejected the telnet username/password" if sent_pw
+                                 else "switch closed the telnet connection during login")
+            clean = ANSI.sub("", buf).replace("\r", "")
+            if sent_pw and LOGIN_BAD.search(clean):
+                raise AuthFailed("switch rejected the telnet login")
+            if time.time() - last > 0.5 and self._at_prompt(clean):
+                return  # logged in (or no login needed)
+            time.sleep(0.05)
+        raise StepError("telnet login timed out (no prompt)")
+
+    def close(self):
+        try:
+            self.sock.close()
         except Exception:
             pass
 
@@ -457,7 +586,8 @@ class Engine:
         s = self.settings
         if not s["switch_host"]:
             raise StepError("Switch IP is not set")
-        sh = Shell(s["switch_host"], s["switch_ssh_port"], s["switch_user"], self.secrets["switch_password"])
+        cls = TelnetShell if s["switch_protocol"] == "telnet" else Shell
+        sh = cls(s["switch_host"], s["switch_ssh_port"], s["switch_user"], self.secrets["switch_password"])
         raw, found = [], []
         try:
             for c in s["switch_pre_commands"].splitlines():

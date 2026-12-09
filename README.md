@@ -6,7 +6,7 @@ A small local web app that takes each Aruba AP through these steps:
 2. Change the admin password (`configure terminal` / `mgmt-user admin <pw>` / `end` / `commit apply`)
 3. `convert-aos-ap cap <controller IP>`
 
-It finds APs by SSHing to the switch and running `show lldp neighbors detail` on the port(s) you name. It logs in as `admin` with the serial number as the password.
+It finds APs by connecting to the switch over telnet (the default) or SSH and running `show lldp neighbors detail` on the port(s) you name. The APs themselves are always reached over SSH. It logs in as `admin` with the serial number as the password.
 
 ## Handling reboots
 
@@ -53,7 +53,7 @@ Passwords are kept only in memory and never written to disk. After restarting th
 
 Then use these settings:
 
-- Switch `127.0.0.1`, port `2222`, user and password `sw`
+- Switch `127.0.0.1`: Telnet on port `2323`, or SSH on port `2222`. User and password `sw`
 - Ports `Gi1/0/1, Gi1/0/2`
 - AP SSH port `2200`
 

@@ -21,7 +21,7 @@
   .card h2 { font-size:14px; margin:0 0 10px; text-transform:uppercase; letter-spacing:.04em; color:var(--mute); }
   label { display:block; font-weight:600; font-size:13px; margin:10px 0 3px; }
   .help { font-size:12px; color:var(--mute); margin-top:2px; }
-  input[type=text], input[type=password], input[type=number], textarea {
+  input[type=text], input[type=password], input[type=number], textarea, select {
     width:100%; padding:7px 9px; border:1px solid #c9ced8; border-radius:6px; font:inherit; background:#fff; color:var(--ink); }
   textarea { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; }
   input:focus, textarea:focus { outline:2px solid var(--acc); outline-offset:-1px; border-color:var(--acc); }
@@ -83,7 +83,9 @@
     <h2>1 · Switch (LLDP discovery)</h2>
     <div class="row">
       <div><label for="switch_host">Switch IP</label><input type="text" id="switch_host"></div>
-      <div style="flex:.45"><label for="switch_ssh_port">SSH port</label><input type="number" id="switch_ssh_port"></div>
+      <div style="flex:.5"><label for="switch_protocol">Connect with</label>
+        <select id="switch_protocol"><option value="telnet">Telnet</option><option value="ssh">SSH</option></select></div>
+      <div style="flex:.4"><label for="switch_ssh_port">Port</label><input type="number" id="switch_ssh_port"></div>
     </div>
     <div class="row">
       <div><label for="switch_user">Switch username</label><input type="text" id="switch_user" autocomplete="off"></div>
@@ -211,7 +213,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const FIELDS = ["switch_host","switch_ssh_port","switch_user","switch_ports","lldp_command","switch_pre_commands",
+const FIELDS = ["switch_protocol","switch_host","switch_ssh_port","switch_user","switch_ports","lldp_command","switch_pre_commands",
   "serial_regex","poll_interval","ap_user","ap_ssh_port","upgrade_command","password_commands","controller_ip",
   "convert_command","upgrade_cmd_timeout","down_timeout","up_timeout","settle_after_password","max_attempts","boot_grace"];
 let loaded = false, lastStatus = {};
@@ -251,6 +253,9 @@ function previewSteps(){
   $("stepsPreview").innerHTML = li.map(x=>`<li>${x}</li>`).join("");
 }
 ["controller_ip","convert_command"].forEach(id=>$(id).addEventListener("input", previewSteps));
+$("switch_protocol").addEventListener("change", e=>{ const p = $("switch_ssh_port");
+  if (e.target.value === "telnet" && p.value === "22") p.value = "23";
+  if (e.target.value === "ssh" && p.value === "23") p.value = "22"; });
 
 function fillForm(s){
   FIELDS.forEach(k=>{ if ($(k)) $(k).value = s[k] ?? ""; });
