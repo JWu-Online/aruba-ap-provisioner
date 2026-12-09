@@ -27,6 +27,10 @@ Double-click `run.bat`. On first run it installs Python's `paramiko` package. Th
 
 To let other PCs on the network use it: `run.bat --host 0.0.0.0`.
 
+## Update it
+
+Double-click `update.bat`. It downloads the latest version from GitHub and lists what changed. Then close the provisioner window and start `run.bat` again. Your settings, AP progress and logs are kept. This needs the folder to have been cloned with `git clone`, not downloaded as a ZIP.
+
 ## Daily use
 
 1. Fill in the switch IP, login, the port(s) the APs plug into, the firmware URL(s), the new password and the controller IP.
