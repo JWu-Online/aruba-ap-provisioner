@@ -398,8 +398,29 @@ def _first_line_after(block, m):
 
 def parse_lldp(text, serial_regex="", forced_port=None):
     text = ANSI.sub("", text).replace("\r", "")
+    # Strip pager leftovers like " --More-- " (and the backspaces some switches use to erase them)
+    text = re.sub(r"[ \t]*--\s*More\s*--[ \t\x08]*", "", text, flags=re.I).replace("\x08", "")
     heads = list(PORT_HDR.finditer(text))
-    if heads:
+    seps = list(re.finditer(r"(?m)^\s*-{10,}\s*$", text))
+    if seps:
+        # Cisco style: one neighbor per dashed section. Some IOS versions print no
+        # "Local Intf" line at all, so the port may be unknown here.
+        blocks = []
+        bounds = [m.end() for m in seps]
+        for i, start in enumerate(bounds):
+            end = seps[i + 1].start() if i + 1 < len(seps) else len(text)
+            b = text[start:end]
+            if not (CHASSIS.search(b) or PORTID.search(b)):
+                continue
+            h = PORT_HDR.search(b)
+            # a "Local Intf" line printed just above the dashes belongs to this block
+            if not h:
+                prev = text[(seps[i - 1].end() if i else 0):seps[i].start()]
+                hp = list(PORT_HDR.finditer(prev))
+                if hp and not (CHASSIS.search(prev[hp[-1].start():])):
+                    h = hp[-1]
+            blocks.append((h.group(1) if h else (forced_port or ""), b))
+    elif heads:
         blocks = []
         for i, h in enumerate(heads):
             end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
@@ -605,6 +626,20 @@ class Engine:
                 out, _ = sh.run(tmpl, 90)
                 raw.append(out)
                 found = parse_lldp(out, s["serial_regex"])
+                if self.ports() and any(not n["port"] for n in found):
+                    # The switch didn't say which local port each neighbor is on
+                    # (some Cisco IOS versions). Ask about each watched port instead.
+                    for p in self.ports():
+                        cmd = (tmpl.replace(" detail", f" {p} detail", 1) if " detail" in tmpl
+                               else f"{tmpl} {p}")
+                        out, _ = sh.run(cmd, 60)
+                        raw.append(f"### Port not shown in the output above, so asked per port: {cmd}\n{out}")
+                        if re.search(r"(?m)^\s*%|invalid input|unknown command", out, re.I):
+                            continue
+                        for nb in parse_lldp(out, s["serial_regex"], forced_port=p):
+                            nb["port"] = p
+                            found = [n for n in found if not (n["mac"] and n["mac"] == nb["mac"])]
+                            found.append(nb)
         finally:
             sh.close()
         return "\n\n".join(raw), found

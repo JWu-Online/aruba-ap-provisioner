@@ -12,6 +12,7 @@ In the provisioner set AP SSH port = 2200.
 """
 import socket
 import threading
+import re
 import time
 
 import paramiko
@@ -132,17 +133,34 @@ class Switch(Device):
 
     def handle(self, ch, line):
         if line.startswith("show lldp neighbors"):
-            out = ["Capability codes: ...", ""]
+            # Mimics a Cisco IOS that prints NO "Local Intf" line in detail output,
+            # with an uplink switch listed first. "show lldp neighbors <port> detail" filters.
+            parts = line.split()
+            want = parts[3] if len(parts) >= 5 and parts[-1] == "detail" else None
+            if want and not re.fullmatch(r"(Gi|Te|Fa)\d+/\d+/\d+", want):
+                ch.send("% Invalid input detected at '^' marker.\r\n")
+                return
+            out, n = ["", "Capability codes:", "    (R) Router, (B) Bridge, (T) Telephone", ""], 0
+            if not want or want == "Gi1/0/48":
+                n += 1
+                out += ["------------------------------------------------", "Chassis id: 00a7.42aa.bb01",
+                        "Port id: Gi1/0/1", "Port Description: GigabitEthernet1/0/1", "System Name: CORE-SW-01",
+                        "", "System Description:", "Cisco IOS Software, C3850 Software, Version 16.12.4", "",
+                        "Time remaining: 95 seconds", "System Capabilities: B,R", "Enabled Capabilities: B,R",
+                        "Management Addresses:", "    IP: 10.0.2.1", ""]
             for ap in self.aps:
+                if want and want != ap.swport:
+                    continue
+                n += 1
+                ser = f", serial:{ap.serial}" if ap.serial_in_lldp else ""
                 out += ["------------------------------------------------",
-                        f"Local Intf: {ap.swport}", f"Chassis id: {ap.mac_cisco}", f"Port id: {ap.mac_cisco}",
-                        "Port Description: eth0", f"System Name: {ap.mac}", "", "System Description: ",
-                        f"ArubaOS (MODEL: 725), Version {ap.version}", ""]
-                if ap.serial_in_lldp:
-                    out.append(f"Serial Number: {ap.serial}")
-                out += ["Time remaining: 101 seconds", "System Capabilities: B,W", "Enabled Capabilities: W",
-                        "Management Addresses:", f"    IP: {ap.ip}", ""]
-            out.append(f"Total entries displayed: {len(self.aps)}")
+                        f"Chassis id: {ap.mac_cisco}", f"Port id: {ap.mac_cisco}", "Port Description: bond0",
+                        f"System Name: {ap.mac}", "", "System Description:",
+                        f"AOS-10 (MODEL: 725), Aruba AP, Version:{ap.version}_94048 SSR{ser}", "",
+                        "Time remaining: 108 seconds", "System Capabilities: B,W", "Enabled Capabilities: W",
+                        "Management Addresses:", f"    IP: {ap.ip}",
+                        "Auto Negotiation - supported, enabled", "Vlan ID: - not advertised", ""]
+            out.append(f"Total entries displayed: {n}")
             ch.send("\r\n".join(out) + "\r\n")
         elif line in ("no page", "terminal length 0"):
             pass
