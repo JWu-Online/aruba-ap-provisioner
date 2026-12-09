@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AP Provisioner</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#f4f5f7; --card:#fff; --ink:#1d2330; --mute:#667085; --line:#e3e6ec; --acc:#ff8300;
+          --ok:#17803d; --err:#c0262d; --warn:#a15c00; --info:#1f5fbf; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; align-items:center; gap:16px; padding:12px 20px; background:#1d2330; color:#fff; position:sticky; top:0; z-index:5; }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  header .state { padding:3px 10px; border-radius:99px; font-size:12px; font-weight:600; }
+  .run { background:var(--ok); } .stop { background:#555; }
+  header .counts { margin-left:auto; display:flex; gap:14px; font-size:13px; }
+  header .counts b { font-size:15px; }
+  main { display:grid; grid-template-columns: 420px 1fr; gap:16px; padding:16px 20px; align-items:start; }
+  @media (max-width:1100px){ main { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:14px; }
+  .card h2 { font-size:14px; margin:0 0 10px; text-transform:uppercase; letter-spacing:.04em; color:var(--mute); }
+  label { display:block; font-weight:600; font-size:13px; margin:10px 0 3px; }
+  .help { font-size:12px; color:var(--mute); margin-top:2px; }
+  input[type=text], input[type=password], input[type=number], textarea {
+    width:100%; padding:7px 9px; border:1px solid #c9ced8; border-radius:6px; font:inherit; background:#fff; color:var(--ink); }
+  textarea { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; }
+  input:focus, textarea:focus { outline:2px solid var(--acc); outline-offset:-1px; border-color:var(--acc); }
+  .row { display:flex; gap:8px; } .row > * { flex:1; }
+  .img-row { display:flex; gap:6px; align-items:center; margin-bottom:6px; }
+  .img-row .n { width:20px; color:var(--mute); font-weight:600; }
+  .img-row input.url { flex:3; } .img-row input.ver { flex:1; }
+  button { font:inherit; padding:7px 13px; border-radius:6px; border:1px solid #c9ced8; background:#fff; cursor:pointer; color:var(--ink); }
+  button:hover { border-color:#8a93a6; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
+  button.go { background:var(--ok); border-color:var(--ok); color:#fff; font-weight:600; }
+  button.small { padding:3px 8px; font-size:12px; }
+  .btns { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  .pill { display:inline-block; padding:2px 9px; border-radius:99px; font-size:12px; font-weight:600; white-space:nowrap; }
+  .s-done { background:#dcf3e3; color:var(--ok); } .s-error { background:#fbe0e1; color:var(--err); }
+  .s-working,.s-waiting,.s-rebooting { background:#e1ebfb; color:var(--info); }
+  .s-paused,.s-blocked,.s-needs_info,.s-new { background:#fdeed6; color:var(--warn); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { text-align:left; color:var(--mute); font-weight:600; border-bottom:1px solid var(--line); padding:6px; font-size:12px; }
+  td { border-bottom:1px solid var(--line); padding:7px 6px; vertical-align:top; }
+  td.mono, .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+  .bar { height:6px; background:#e7e9ee; border-radius:3px; overflow:hidden; margin-top:4px; min-width:90px; }
+  .bar i { display:block; height:100%; background:var(--acc); }
+  .msg { color:var(--mute); font-size:12px; max-width:420px; }
+  .problems { background:#fff6e5; border:1px solid #f3cf8f; color:#7a4a00; border-radius:6px; padding:8px 10px; margin-bottom:12px; font-size:13px; }
+  .ports { display:flex; gap:10px; flex-wrap:wrap; }
+  .port { border:1px solid var(--line); border-radius:8px; padding:10px 12px; min-width:220px; flex:1; }
+  .port .p { font-weight:700; } .port.done { border-color:var(--ok); background:#f1fbf4; } .port.error { border-color:var(--err); background:#fdf3f3; }
+  .port.empty { color:var(--mute); }
+  pre { background:#11151d; color:#d7dce5; padding:10px; border-radius:6px; overflow:auto; max-height:360px; font-size:12px; white-space:pre-wrap; }
+  details summary { cursor:pointer; font-weight:600; color:var(--mute); font-size:13px; margin:8px 0; }
+  dialog { border:none; border-radius:10px; padding:0; width:min(900px,95vw); box-shadow:0 20px 60px rgba(0,0,0,.35); }
+  dialog .hd { display:flex; justify-content:space-between; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); }
+  dialog .bd { padding:14px; } dialog pre { max-height:65vh; }
+  .toast { position:fixed; bottom:18px; right:18px; background:#1d2330; color:#fff; padding:10px 14px; border-radius:8px; opacity:0; transition:opacity .2s; z-index:20; max-width:480px; }
+  .toast.show { opacity:1; }
+  .ok-t { color:var(--ok); } .err-t { color:var(--err); }
+  .stepslist { margin:6px 0 0; padding-left:18px; font-size:12.5px; color:var(--mute); }
+  .actions button { margin:0 3px 3px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Aruba AP Provisioner</h1>
+  <span id="runstate" class="state stop">STOPPED</span>
+  <button class="go" id="btnStart">Start</button>
+  <button id="btnPause">Pause</button>
+  <div class="counts">
+    <span>Done <b id="cDone">0</b></span>
+    <span>In progress <b id="cWork">0</b></span>
+    <span>Errors <b id="cErr">0</b></span>
+    <span>Total <b id="cAll">0</b></span>
+  </div>
+</header>
+
+<main>
+<section>
+  <div class="card">
+    <h2>1 · Switch (LLDP discovery)</h2>
+    <div class="row">
+      <div><label for="switch_host">Switch IP</label><input type="text" id="switch_host"></div>
+      <div style="flex:.45"><label for="switch_ssh_port">SSH port</label><input type="number" id="switch_ssh_port"></div>
+    </div>
+    <div class="row">
+      <div><label for="switch_user">Switch username</label><input type="text" id="switch_user" autocomplete="off"></div>
+      <div><label for="switch_password">Switch password</label><input type="password" id="switch_password" autocomplete="new-password">
+        <div class="help" id="switch_password_hint"></div></div>
+    </div>
+    <label for="switch_ports">Port(s) the APs plug into</label>
+    <input type="text" id="switch_ports">
+    <div class="help">Exactly as the switch prints it in the LLDP output. Separate several ports with commas to do several APs at once.</div>
+    <label for="lldp_command">LLDP command</label>
+    <input type="text" id="lldp_command">
+    <div class="help">Use <code>{port}</code> in the command to run it once per port instead.</div>
+    <details>
+      <summary>More switch options</summary>
+      <label for="switch_pre_commands">Commands sent after login (one per line)</label>
+      <textarea id="switch_pre_commands" rows="2"></textarea>
+      <div class="help">Turns off paging. Lines the switch doesn't understand are harmless.</div>
+      <label for="serial_regex">Serial number pattern in LLDP output (regex, first group = serial)</label>
+      <input type="text" id="serial_regex" class="mono">
+      <label for="poll_interval">Poll every (seconds)</label>
+      <input type="number" id="poll_interval">
+    </details>
+    <div class="btns"><button id="btnTest">Save &amp; test switch</button></div>
+    <div id="switchStatus" class="help" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
+    <h2>2 · What to do to each AP</h2>
+    <label>Firmware images, applied in this order</label>
+    <div id="images"></div>
+    <div class="help">Full URL to each .bin. The expected version is read from the file name (used to skip/verify); override it if needed.</div>
+    <div class="btns" style="margin-top:6px"><button class="small" id="btnAddImg">+ Add image</button></div>
+
+    <label for="new_password">New admin password</label>
+    <input type="password" id="new_password" autocomplete="new-password">
+    <label for="new_password2">Confirm new password</label>
+    <input type="password" id="new_password2" autocomplete="new-password">
+    <div class="help" id="new_password_hint"></div>
+
+    <label for="controller_ip">Controller IP for convert-aos-ap</label>
+    <input type="text" id="controller_ip">
+
+    <details>
+      <summary>Commands &amp; AP login</summary>
+      <div class="row">
+        <div><label for="ap_user">AP username</label><input type="text" id="ap_user"></div>
+        <div style="flex:.45"><label for="ap_ssh_port">AP SSH port</label><input type="number" id="ap_ssh_port"></div>
+      </div>
+      <div class="help">First login uses the serial number as the password.</div>
+      <label for="upgrade_command">Upgrade command</label>
+      <input type="text" id="upgrade_command" class="mono">
+      <label for="password_commands">Password change commands (one per line)</label>
+      <textarea id="password_commands" rows="4"></textarea>
+      <div class="help"><code>{password}</code> is replaced with the new password.</div>
+      <label for="convert_command">Convert command</label>
+      <input type="text" id="convert_command" class="mono">
+      <label><input type="checkbox" id="wait_after_convert"> Wait for the AP to reboot and come back after converting</label>
+    </details>
+    <details>
+      <summary>Timing &amp; retries</summary>
+      <div class="row">
+        <div><label for="upgrade_cmd_timeout">Upgrade cmd max (s)</label><input type="number" id="upgrade_cmd_timeout"></div>
+        <div><label for="down_timeout">Wait for reboot (s)</label><input type="number" id="down_timeout"></div>
+      </div>
+      <div class="row">
+        <div><label for="up_timeout">Wait to come back (s)</label><input type="number" id="up_timeout"></div>
+        <div><label for="settle_after_password">Watch after pw change (s)</label><input type="number" id="settle_after_password"></div>
+      </div>
+      <div class="row">
+        <div><label for="max_attempts">Attempts per step</label><input type="number" id="max_attempts"></div>
+        <div><label for="boot_grace">Wait after boot (s)</label><input type="number" id="boot_grace"></div>
+      </div>
+    </details>
+    <div class="help" style="margin-top:10px">Steps each AP will go through:</div>
+    <ol class="stepslist" id="stepsPreview"></ol>
+    <div class="btns"><button class="primary" id="btnSave">Save settings</button></div>
+  </div>
+
+  <div class="card">
+    <h2>Extras</h2>
+    <details>
+      <summary>Import MAC → serial list (if LLDP doesn't show serials)</summary>
+      <textarea id="serialCsv" rows="5"></textarea>
+      <div class="help">Paste CSV, one AP per line: <code>MAC,serial</code> (either order). <span id="serialCount"></span></div>
+      <div class="btns"><button id="btnSerials">Import</button></div>
+    </details>
+    <details>
+      <summary>Add an AP by hand (skip LLDP)</summary>
+      <div class="row">
+        <div><label for="m_ip">AP IP</label><input type="text" id="m_ip"></div>
+        <div><label for="m_serial">Serial</label><input type="text" id="m_serial"></div>
+      </div>
+      <label for="m_mac">MAC (optional)</label><input type="text" id="m_mac">
+      <div class="btns"><button id="btnAdd">Add</button></div>
+    </details>
+    <label style="font-weight:400;margin-top:12px"><input type="checkbox" id="beep" checked> Beep when an AP finishes or fails</label>
+    <div class="btns"><a href="/api/export.csv"><button>Download results CSV</button></a></div>
+  </div>
+</section>
+
+<section>
+  <div id="problems"></div>
+  <div class="card">
+    <h2>Ports</h2>
+    <div class="ports" id="ports"></div>
+  </div>
+  <div class="card">
+    <h2>Access points</h2>
+    <table>
+      <thead><tr><th>Port</th><th>MAC / IP</th><th>Serial</th><th>Progress</th><th>Status</th><th></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div id="emptyMsg" class="help" style="padding:10px 0">No APs yet. Fill in the settings, press <b>Start</b>, and plug an AP into the port.</div>
+  </div>
+  <div class="card">
+    <h2>Activity</h2>
+    <pre id="events" style="max-height:260px"></pre>
+  </div>
+</section>
+</main>
+
+<dialog id="dlg"><div class="hd"><b id="dlgTitle"></b><button class="small" onclick="dlg.close()">Close</button></div>
+  <div class="bd" id="dlgBody"></div></dialog>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const FIELDS = ["switch_host","switch_ssh_port","switch_user","switch_ports","lldp_command","switch_pre_commands",
+  "serial_regex","poll_interval","ap_user","ap_ssh_port","upgrade_command","password_commands","controller_ip",
+  "convert_command","upgrade_cmd_timeout","down_timeout","up_timeout","settle_after_password","max_attempts","boot_grace"];
+let loaded = false, lastStatus = {};
+
+function toast(t, bad){ const e=$("toast"); e.textContent=t; e.style.background=bad?"#8c1d22":"#1d2330";
+  e.classList.add("show"); clearTimeout(e._t); e._t=setTimeout(()=>e.classList.remove("show"), 4000); }
+async function api(path, body){
+  const r = await fetch(path, {method: body===undefined?"GET":"POST", headers:{"Content-Type":"application/json"},
+    body: body===undefined?undefined:JSON.stringify(body)});
+  const j = await r.json().catch(()=>({}));
+  if (!r.ok || j.ok===false) throw new Error(j.error || r.statusText);
+  return j;
+}
+function esc(s){ return String(s??"").replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+function imgRow(i, img){
+  const d = document.createElement("div"); d.className="img-row";
+  d.innerHTML = `<span class="n">${i+1}</span><input type="text" class="url" aria-label="Image ${i+1} URL">
+    <input type="text" class="ver" aria-label="Image ${i+1} expected version" title="Expected version (auto from file name)">
+    <button class="small" title="Remove">✕</button>`;
+  d.querySelector(".url").value = img.url||""; d.querySelector(".ver").value = img.version||"";
+  d.querySelector(".url").addEventListener("input", e=>{
+    const m = e.target.value.match(/_(\d+\.\d+\.\d+\.\d+)_\d+/) || e.target.value.match(/(\d+\.\d+\.\d+\.\d+)/);
+    const v = d.querySelector(".ver"); if (!v.dataset.manual) v.value = m?m[1]:""; previewSteps(); });
+  d.querySelector(".ver").addEventListener("input", e=>{ e.target.dataset.manual = e.target.value? "1":""; previewSteps(); });
+  d.querySelector("button").onclick = ()=>{ d.remove(); renumber(); previewSteps(); };
+  return d;
+}
+function renumber(){ [...$("images").children].forEach((r,i)=>r.querySelector(".n").textContent=i+1); }
+function images(){ return [...$("images").children].map(r=>({url:r.querySelector(".url").value.trim(), version:r.querySelector(".ver").value.trim()})); }
+function previewSteps(){
+  const li = [];
+  images().filter(i=>i.url).forEach(i=>li.push(`Upgrade to ${esc(i.version || i.url.split("/").pop())}`));
+  if (!li.length) li.push(`<span class="err-t">no firmware images yet</span>`);
+  li.push("Change admin password");
+  li.push(`${esc(($("convert_command").value||"").replace("{controller}", $("controller_ip").value || "‹controller IP›"))}`);
+  $("stepsPreview").innerHTML = li.map(x=>`<li>${x}</li>`).join("");
+}
+["controller_ip","convert_command"].forEach(id=>$(id).addEventListener("input", previewSteps));
+
+function fillForm(s){
+  FIELDS.forEach(k=>{ if ($(k)) $(k).value = s[k] ?? ""; });
+  $("wait_after_convert").checked = !!s.wait_after_convert;
+  $("images").innerHTML = ""; (s.images&&s.images.length?s.images:[{url:"",version:""}]).forEach((im,i)=>{
+    const r = imgRow(i, im); $("images").appendChild(r);
+    if (im.version) r.querySelector(".ver").dataset.manual = "1";
+    else r.querySelector(".url").dispatchEvent(new Event("input")); });
+  previewSteps();
+}
+function hints(s){
+  $("switch_password_hint").innerHTML = s.switch_password_set ? '<span class="ok-t">✓ saved for this session — leave blank to keep</span>' : 'Kept in memory only, re-enter after restarting the program.';
+  $("new_password_hint").innerHTML = s.new_password_set ? '<span class="ok-t">✓ saved for this session — leave blank to keep</span>' : 'Kept in memory only, re-enter after restarting the program.';
+}
+function collect(){
+  const p1 = $("new_password").value, p2 = $("new_password2").value;
+  if (p1 !== p2) throw new Error("The two new password fields don't match");
+  const ip = $("controller_ip").value.trim();
+  if (ip && !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) throw new Error("Controller IP doesn't look like an IP address");
+  const d = {}; FIELDS.forEach(k=>d[k] = $(k).value);
+  d.wait_after_convert = $("wait_after_convert").checked;
+  d.images = images();
+  d.switch_password = $("switch_password").value; d.new_password = p1;
+  return d;
+}
+async function save(quiet){
+  const d = collect();
+  await api("/api/settings", d);
+  $("switch_password").value = ""; $("new_password").value = ""; $("new_password2").value = "";
+  if (!quiet) toast("Settings saved");
+  await refresh();
+}
+
+$("btnAddImg").onclick = ()=>{ $("images").appendChild(imgRow($("images").children.length, {})); };
+$("btnSave").onclick = ()=>save().catch(e=>toast(e.message,true));
+$("btnStart").onclick = async ()=>{ try{ await save(true); await api("/api/start",{}); toast("Started — watching the switch"); refresh(); }catch(e){ toast(e.message,true);} };
+$("btnPause").onclick = async ()=>{ await api("/api/pause",{}); toast("Paused — APs finish their current step"); refresh(); };
+$("btnTest").onclick = async ()=>{
+  try { await save(true); $("switchStatus").textContent = "Connecting…";
+    const j = await api("/api/test_switch", {});
+    const rows = j.neighbors.map(n=>`<tr><td>${esc(n.port)}</td><td class="mono">${esc(n.mac)}</td><td class="mono">${esc(n.ip)}</td><td class="mono">${esc(n.serial)||'<span class="err-t">not found</span>'}</td><td>${esc(n.name)}</td></tr>`).join("");
+    $("switchStatus").innerHTML = `<span class="ok-t">Connected.</span> ${j.neighbors.length} neighbor(s) parsed.`;
+    showDlg("Switch test", `<table><thead><tr><th>Port</th><th>MAC</th><th>IP</th><th>Serial</th><th>Name</th></tr></thead><tbody>${rows||'<tr><td colspan=5>Nothing parsed — check the raw output below</td></tr>'}</tbody></table>
+      <div class="help" style="margin:10px 0 4px">Watched ports: ${esc(j.ports.join(", ")||"none set")}. Raw output:</div><pre>${esc(j.raw)}</pre>`);
+  } catch(e){ $("switchStatus").innerHTML = `<span class="err-t">${esc(e.message)}</span>`; }
+};
+$("btnSerials").onclick = async ()=>{ try{ const j = await api("/api/serials",{csv:$("serialCsv").value}); toast(`Imported ${j.imported} serial(s)`); $("serialCsv").value=""; refresh(); }catch(e){toast(e.message,true);} };
+$("btnAdd").onclick = async ()=>{ try{ await api("/api/add",{ip:$("m_ip").value, serial:$("m_serial").value, mac:$("m_mac").value}); toast("Added"); refresh(); }catch(e){toast(e.message,true);} };
+
+function showDlg(title, html){ $("dlgTitle").textContent = title; $("dlgBody").innerHTML = html; $("dlg").showModal(); }
+async function act(id, a, data){
+  try { const j = await api(`/api/ap/${encodeURIComponent(id)}/${a}`, data||{}); if (j.msg && j.msg!=="ok") toast(j.msg); refresh(); }
+  catch(e){ toast(e.message,true); }
+}
+async function showLog(id){
+  const t = await (await fetch(`/api/ap/${encodeURIComponent(id)}/log`)).text();
+  showDlg(`Log — ${id}`, `<pre>${esc(t)}</pre>`); const p = $("dlgBody").querySelector("pre"); p.scrollTop = p.scrollHeight;
+}
+function editAP(id, r){
+  showDlg(`Edit ${id}`, `<label>Serial number</label><input type="text" id="e_serial" value="${esc(r.serial)}">
+    <label>IP address</label><input type="text" id="e_ip" value="${esc(r.ip)}">
+    <div class="btns"><button class="primary" id="e_save">Save</button></div>`);
+  $("e_save").onclick = ()=>{ act(id,"set",{serial:$("e_serial").value, ip:$("e_ip").value}); $("dlg").close(); };
+}
+window._recs = {};
+
+let audio;
+function beep(good){ if (!$("beep").checked) return; try{ audio = audio || new AudioContext();
+  const o = audio.createOscillator(), g = audio.createGain(); o.connect(g); g.connect(audio.destination);
+  o.frequency.value = good?880:220; g.gain.value=.15; o.start(); o.stop(audio.currentTime + (good?.25:.6)); }catch(e){} }
+
+const LABEL = {new:"Queued", needs_info:"Needs info", blocked:"Blocked", working:"Working", waiting:"Waiting",
+  rebooting:"Rebooting", paused:"Paused", error:"Error", done:"Done"};
+
+function render(st){
+  if (!loaded){ fillForm(st.settings); loaded = true; }
+  hints(st.settings);
+  $("runstate").textContent = st.running ? "RUNNING" : "STOPPED";
+  $("runstate").className = "state " + (st.running ? "run" : "stop");
+  const R = st.records;
+  $("cDone").textContent = R.filter(r=>r.status==="done").length;
+  $("cWork").textContent = R.filter(r=>["working","waiting","rebooting"].includes(r.status)).length;
+  $("cErr").textContent = R.filter(r=>r.status==="error").length;
+  $("cAll").textContent = R.length;
+  $("serialCount").textContent = st.serial_count ? `${st.serial_count} serial(s) on file.` : "";
+  $("problems").innerHTML = st.problems.length ? `<div class="problems"><b>Before starting:</b> ${st.problems.map(esc).join(" · ")}</div>` : "";
+  const sw = st.switch;
+  if (sw.at) $("switchStatus").innerHTML = `${sw.ok?'<span class="ok-t">●</span>':'<span class="err-t">●</span>'} Last poll ${esc(sw.at)} — ${esc(sw.msg)}`;
+
+  // ports
+  const byMac = {}; R.forEach(r=>{ if (r.mac) byMac[r.mac]=r; });
+  const ports = (st.settings.switch_ports||"").split(/[,\s]+/).filter(Boolean);
+  $("ports").innerHTML = ports.length ? ports.map(p=>{
+    const nb = st.ports[p]; const r = nb && byMac[nb.mac];
+    if (!nb) return `<div class="port empty"><div class="p">${esc(p)}</div>${st.running?"Waiting for an AP…":"Press Start to watch this port"}</div>`;
+    const cls = r && r.status==="done" ? "done" : r && r.status==="error" ? "error" : "";
+    const big = r && r.status==="done" ? "<b class='ok-t'>✓ Done — swap in the next AP</b>" :
+                r && r.status==="error" ? "<b class='err-t'>✕ Failed — see log</b>" : esc(r ? LABEL[r.status]||r.status : "");
+    return `<div class="port ${cls}"><div class="p">${esc(p)}</div><div class="mono">${esc(nb.mac)} · ${esc(nb.ip||"no IP")}</div>
+      <div>${big}</div></div>`; }).join("") : `<div class="help">Enter the port(s) in switch settings.</div>`;
+
+  // table
+  $("emptyMsg").style.display = R.length ? "none" : "";
+  R.sort((a,b)=> (b.updated||"").localeCompare(a.updated||""));
+  window._recs = {};
+  $("rows").innerHTML = R.map(r=>{
+    window._recs[r.id] = r;
+    const pct = r.total ? Math.round(100 * Math.min(r.step, r.total) / r.total) : 0;
+    const id = esc(r.id);
+    const btn = (a,t)=>`<button class="small" onclick="act('${id}','${a}')">${t}</button>`;
+    let acts = `<button class="small" onclick="showLog('${id}')">Log</button><button class="small" onclick="editAP('${id}', window._recs['${id}'])">Edit</button>`;
+    if (r.alive) acts += btn("stop","Stop");
+    else {
+      if (r.status !== "done") acts += btn("resume", r.status==="error"||r.status==="paused" ? "Retry" : "Start");
+      acts += btn("restart","From step 1");
+      if (r.status !== "done") acts += btn("done","Mark done");
+      acts += `<button class="small" onclick="if(confirm('Remove ${id} from the list?'))act('${id}','forget')">Remove</button>`;
+    }
+    return `<tr><td>${esc(r.port)}</td>
+      <td class="mono">${esc(r.mac||"—")}<br>${esc(r.ip||"no IP")}</td>
+      <td class="mono">${esc(r.serial)||'<span class="err-t">missing</span>'}${r.pw_changed?'<div class="help">new pw active</div>':''}</td>
+      <td style="min-width:150px">${Math.min(r.step, r.total)}/${r.total} ${r.step_label?"· "+esc(r.step_label):""}<div class="bar"><i style="width:${pct}%"></i></div>
+        ${r.version?`<div class="help">running ${esc(r.version)}</div>`:""}</td>
+      <td><span class="pill s-${esc(r.status)}">${esc(LABEL[r.status]||r.status)}</span><div class="msg">${esc(r.msg)}</div><div class="help">${esc(r.updated||"")}</div></td>
+      <td class="actions">${acts}</td></tr>`;
+  }).join("");
+
+  // beeps on transitions
+  R.forEach(r=>{ const prev = lastStatus[r.id];
+    if (prev && prev !== r.status && (r.status==="done" || r.status==="error")) beep(r.status==="done");
+    lastStatus[r.id] = r.status; });
+
+  const ev = $("events"); const atBottom = ev.scrollTop + ev.clientHeight >= ev.scrollHeight - 5;
+  ev.textContent = st.events.join("\n"); if (atBottom) ev.scrollTop = ev.scrollHeight;
+}
+async function refresh(){ try { render(await api("/api/state")); } catch(e){ console.error(e); } }
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>

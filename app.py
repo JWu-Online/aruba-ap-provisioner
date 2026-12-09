@@ -1,0 +1,985 @@
+#!/usr/bin/env python3
+"""
+Aruba AP batch provisioner.
+
+Watches one or more switch ports via LLDP, logs into each AP that appears
+(admin / serial number), and walks it through:
+
+    1..N  upgrade-image <url>      (one step per firmware image, in order)
+    N+1   change the admin password (configure terminal / mgmt-user admin ...)
+    N+2   convert-aos-ap cap <controller-ip>
+
+Every step survives reboots: the AP keeps its IP (DHCP is pinned per MAC), so
+the worker waits for SSH to go down and come back, logs in again (trying both
+the serial and the new password), verifies the step took, and carries on.
+
+Run:  python app.py            then open http://127.0.0.1:8080
+"""
+import argparse
+import csv
+import io
+import json
+import os
+import re
+import socket
+import threading
+import time
+import traceback
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+import paramiko
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(BASE, "data")
+LOGS = os.path.join(DATA, "logs")
+SETTINGS_FILE = os.path.join(DATA, "settings.json")
+STATE_FILE = os.path.join(DATA, "state.json")
+SERIALS_FILE = os.path.join(DATA, "serials.json")
+STATIC = os.path.join(BASE, "static")
+
+DEFAULT_SETTINGS = {
+    # switch
+    "switch_host": "",
+    "switch_ssh_port": 22,
+    "switch_user": "",
+    "switch_pre_commands": "no page\nterminal length 0",
+    "lldp_command": "show lldp neighbors detail",
+    "switch_ports": "",
+    "poll_interval": 15,
+    "serial_regex": r"(?i)serial(?:[ _-]?(?:number|num|no\.?|#))?\s*[:=]?\s*([A-Z0-9]{8,14})",
+    # AP
+    "ap_user": "admin",
+    "ap_ssh_port": 22,
+    "images": [{"url": "", "version": ""}, {"url": "", "version": ""}],
+    "upgrade_command": "upgrade-image {url}",
+    "password_commands": "configure terminal\nmgmt-user admin {password}\nend\ncommit apply",
+    "controller_ip": "",
+    "convert_command": "convert-aos-ap cap {controller}",
+    "wait_after_convert": True,
+    # timing (seconds)
+    "upgrade_cmd_timeout": 1200,
+    "down_timeout": 900,
+    "up_timeout": 1800,
+    "settle_after_password": 45,
+    "boot_grace": 15,
+    "max_attempts": 3,
+}
+SECRET_KEYS = ("switch_password", "new_password")
+ACTIVE = ("working", "waiting", "rebooting")
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]")
+MORE = re.compile(r"(--\s*More\s*--|<--- More --->|Press any key to continue|-- MORE --)", re.I)
+CONFIRM = re.compile(r"(\(y/n\)|\[y/n\]|\(yes/no\)|\[yes/no\]|continue\s*\?)[^\n]{0,20}$", re.I)
+PROMPT = re.compile(r"^[\w\-.:/()@\[\]~ ]{1,80}[#>$]$")
+ERRORS = re.compile(
+    r"(error|fail|invalid|not found|unable|refused|denied|incorrect|unknown command|"
+    r"unrecognized|bad (url|image)|(?:^|\n)\s*% )", re.I)
+IPV4 = re.compile(r"\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b")
+MAC_ANY = re.compile(
+    r"([0-9a-f]{2}(?:[:\- ][0-9a-f]{2}){5}|[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}|\b[0-9a-f]{12}\b)", re.I)
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def norm_mac(s):
+    h = re.sub(r"[^0-9a-fA-F]", "", s or "").lower()
+    if len(h) != 12:
+        return ""
+    return ":".join(h[i:i + 2] for i in range(0, 12, 2))
+
+
+def version_from_url(url):
+    m = re.search(r"_(\d+\.\d+\.\d+\.\d+)_\d+", url) or re.search(r"(\d+\.\d+\.\d+\.\d+)", url)
+    return m.group(1) if m else ""
+
+
+def tcp_ok(host, port, timeout=3.0):
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class AuthFailed(Exception):
+    pass
+
+
+class StepError(Exception):
+    pass
+
+
+class Aborted(Exception):
+    pass
+
+
+class NoRetry(Exception):
+    """A step that must not be repeated automatically."""
+
+
+# --------------------------------------------------------------------------- SSH
+class Shell:
+    """Interactive CLI session (Aruba AP / switch CLIs need a real shell)."""
+
+    def __init__(self, host, port, user, password, timeout=20):
+        self.host = host
+        sock = socket.create_connection((host, int(port)), timeout=timeout)
+        self.t = paramiko.Transport(sock)
+        self.t.banner_timeout = 30
+        self.t.start_client(timeout=timeout)
+
+        def kbd(title, instr, prompts):
+            return [password for _ in prompts]
+
+        try:
+            try:
+                self.t.auth_password(user, password)
+            except paramiko.BadAuthenticationType as e:
+                if "keyboard-interactive" not in e.allowed_types:
+                    raise AuthFailed(str(e))
+                self.t.auth_interactive(user, kbd)
+            except paramiko.AuthenticationException:
+                try:
+                    self.t.auth_interactive(user, kbd)
+                except Exception:
+                    raise AuthFailed("bad password")
+        except AuthFailed:
+            self.t.close()
+            raise
+        except paramiko.AuthenticationException as e:
+            self.t.close()
+            raise AuthFailed(str(e))
+        if not self.t.is_authenticated():
+            self.t.close()
+            raise AuthFailed("not authenticated")
+        self.ch = self.t.open_session()
+        self.ch.get_pty(width=511, height=1000)
+        self.ch.invoke_shell()
+        self.ch.settimeout(0.0)
+        self.wait_prompt(30)
+
+    def _closed(self):
+        return self.ch.closed or self.ch.eof_received or not self.t.is_active()
+
+    def _read(self):
+        try:
+            if self.ch.recv_ready():
+                return self.ch.recv(65535).decode("utf-8", "replace")
+        except (OSError, socket.timeout, EOFError):
+            pass
+        return ""
+
+    @staticmethod
+    def _at_prompt(clean):
+        last = clean.rstrip(" ").rsplit("\n", 1)[-1].strip()
+        return bool(PROMPT.match(last))
+
+    def wait_prompt(self, timeout):
+        buf, start, last, nudged = "", time.time(), time.time(), False
+        while time.time() - start < timeout:
+            d = self._read()
+            if d:
+                buf += d
+                last = time.time()
+                clean = ANSI.sub("", buf)
+                if MORE.search(clean[-60:]):
+                    self.ch.send(" ")
+                continue
+            if self._closed():
+                raise StepError("session closed during login")
+            clean = ANSI.sub("", buf).replace("\r", "")
+            if time.time() - last > 0.5 and self._at_prompt(clean):
+                return
+            if not nudged and time.time() - start > 5:
+                self.ch.send("\n")
+                nudged = True
+            time.sleep(0.05)
+        raise StepError("no CLI prompt after login")
+
+    def run(self, cmd, timeout=60):
+        """Send one command. Returns (output, closed). Pages and answers y/n prompts."""
+        self.ch.send(cmd + "\n")
+        buf, start, last, answered_at = "", time.time(), time.time(), -1
+        while True:
+            d = self._read()
+            if d:
+                buf += d
+                last = time.time()
+                clean = ANSI.sub("", buf).replace("\r", "")
+                if MORE.search(clean[-60:]):
+                    self.ch.send(" ")
+                elif CONFIRM.search(clean[-160:]) and len(clean) > answered_at:
+                    word = "yes" if re.search(r"yes/no", clean[-160:], re.I) else "y"
+                    self.ch.send(word + "\n")
+                    answered_at = len(clean) + 1
+                continue
+            clean = ANSI.sub("", buf).replace("\r", "")
+            if self._closed():
+                return self._strip(clean, cmd), True
+            if time.time() - last > 0.4 and "\n" in clean and self._at_prompt(clean):
+                return self._strip(clean, cmd), False
+            if time.time() - start > timeout:
+                return self._strip(clean, cmd) + "\n[timed out waiting for prompt]", False
+            time.sleep(0.05)
+
+    @staticmethod
+    def _strip(clean, cmd):
+        lines = clean.split("\n")
+        if lines and cmd.strip() and cmd.strip()[:20] in lines[0]:
+            lines = lines[1:]
+        if lines and PROMPT.match(lines[-1].strip()):
+            lines = lines[:-1]
+        return "\n".join(lines).strip()
+
+    def close(self):
+        try:
+            self.ch.close()
+        except Exception:
+            pass
+        try:
+            self.t.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- LLDP parsing
+PORT_HDR = re.compile(
+    r"(?im)^\s*(?:local\s*(?:intf|interface|port)(?:\s*id)?|port|localport)\s*[:=]\s*(\S+)")
+CHASSIS = re.compile(r"(?im)^\s*(?:neighbor\s+)?chassis[ -]?id\s*[:=]\s*(.+)$")
+PORTID = re.compile(r"(?im)^\s*(?:neighbor\s+)?port[ -]?id\s*[:=]\s*(.+)$")
+SYSNAME = re.compile(r"(?im)^\s*(?:system\s*name|sysname|neighbor\s+chassis-name)\s*[:=]\s*(.*)$")
+SYSDESC = re.compile(
+    r"(?im)^\s*(?:system\s*descr(?:iption)?|sysdescr|neighbor\s+chassis-description)\s*[:=]\s*(.*)$")
+
+
+def _first_line_after(block, m):
+    val = m.group(1).strip()
+    if val:
+        return val
+    rest = block[m.end():].split("\n")
+    for ln in rest:
+        if ln.strip():
+            return ln.strip()
+    return ""
+
+
+def parse_lldp(text, serial_regex="", forced_port=None):
+    text = ANSI.sub("", text).replace("\r", "")
+    heads = list(PORT_HDR.finditer(text))
+    if heads:
+        blocks = []
+        for i, h in enumerate(heads):
+            end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+            blocks.append((h.group(1), text[h.start():end]))
+    else:
+        blocks = [(forced_port or "", text)]
+    out = []
+    try:
+        sre = re.compile(serial_regex) if serial_regex else None
+    except re.error:
+        sre = None
+    for port, b in blocks:
+        nb = {"port": port or (forced_port or ""), "mac": "", "ip": "", "name": "", "descr": "", "serial": ""}
+        for rx in (CHASSIS, PORTID):
+            m = rx.search(b)
+            if m:
+                mm = MAC_ANY.search(m.group(1))
+                if mm and norm_mac(mm.group(1)):
+                    nb["mac"] = norm_mac(mm.group(1))
+                    break
+        m = SYSNAME.search(b)
+        if m:
+            nb["name"] = _first_line_after(b, m)
+        m = SYSDESC.search(b)
+        if m:
+            nb["descr"] = _first_line_after(b, m)
+        mg = re.search(r"(?i)manag", b)
+        ips = [ip for ip in IPV4.findall(b[mg.start():] if mg else b) if ip != "0.0.0.0"]
+        if not ips:
+            ips = [ip for ip in IPV4.findall(b) if ip != "0.0.0.0"]
+        nb["ip"] = ips[0] if ips else ""
+        if sre:
+            m = sre.search(b)
+            if m:
+                nb["serial"] = (m.group(1) if m.groups() else m.group(0)).strip()
+        if not nb["serial"] and re.fullmatch(r"[A-Z]{2}[A-Z0-9]{8}", nb["name"] or ""):
+            nb["serial"] = nb["name"]  # Aruba serial used as hostname
+        if nb["mac"] or nb["ip"]:
+            out.append(nb)
+    return out
+
+
+def port_match(a, b):
+    a, b = (a or "").strip().lower(), (b or "").strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    ta, tb = re.search(r"[\d/.:]+$", a), re.search(r"[\d/.:]+$", b)
+    return bool(ta and tb and ta.group() == tb.group())
+
+
+# --------------------------------------------------------------------------- engine
+class Engine:
+    def __init__(self):
+        os.makedirs(LOGS, exist_ok=True)
+        self.lock = threading.RLock()
+        self.settings = dict(DEFAULT_SETTINGS)
+        self.settings.update(self._load(SETTINGS_FILE, {}))
+        self.secrets = {k: "" for k in SECRET_KEYS}
+        self.records = self._load(STATE_FILE, {})
+        self.serials = self._load(SERIALS_FILE, {})
+        for r in self.records.values():
+            if r.get("status") in ACTIVE:
+                r["status"] = "paused"
+                r["msg"] = "Program restarted - press Resume"
+        self.running = False
+        self.ports_view = {}
+        self.switch = {"ok": None, "msg": "Not polled yet", "at": "", "raw": ""}
+        self.events = []
+        self.workers = {}
+        self._poll_now = threading.Event()
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+
+    # ---- persistence
+    @staticmethod
+    def _load(path, default):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return default
+
+    @staticmethod
+    def _dump(path, obj):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=1)
+        os.replace(tmp, path)
+
+    def save(self):
+        with self.lock:
+            self._dump(STATE_FILE, self.records)
+
+    def save_settings(self):
+        with self.lock:
+            self._dump(SETTINGS_FILE, self.settings)
+
+    # ---- logging
+    def mask(self, s):
+        s = str(s)
+        for k in SECRET_KEYS:
+            v = self.secrets.get(k)
+            if v and len(v) >= 4:
+                s = s.replace(v, "****")
+        return s
+
+    def event(self, msg):
+        with self.lock:
+            self.events.append(f"{now()}  {self.mask(msg)}")
+            self.events = self.events[-300:]
+
+    def log(self, rec, msg, status=None):
+        msg = self.mask(msg)
+        line = f"{now()}  {msg}"
+        with self.lock:
+            rec["msg"] = msg.split("\n")[0][:200]
+            rec["updated"] = now()
+            if status:
+                rec["status"] = status
+            rec.setdefault("tail", []).append(line[:400])
+            rec["tail"] = rec["tail"][-25:]
+            self.save()
+        try:
+            with open(os.path.join(LOGS, rec["id"].replace(":", "") + ".log"), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+        self.event(f"[{rec.get('port') or '-'} {rec['mac'] or rec['ip']}] {msg.splitlines()[0] if msg else ''}")
+
+    # ---- settings / validation
+    def public_settings(self):
+        s = dict(self.settings)
+        for k in SECRET_KEYS:
+            s[k + "_set"] = bool(self.secrets.get(k))
+        return s
+
+    def update_settings(self, data):
+        with self.lock:
+            for k, v in data.items():
+                if k in SECRET_KEYS:
+                    if v:
+                        self.secrets[k] = v
+                elif k in DEFAULT_SETTINGS:
+                    d = DEFAULT_SETTINGS[k]
+                    if isinstance(d, bool):
+                        v = bool(v)
+                    elif isinstance(d, int):
+                        v = int(v)
+                    elif k == "images":
+                        v = [{"url": (i.get("url") or "").strip(),
+                              "version": (i.get("version") or "").strip()} for i in v]
+                    elif isinstance(v, str):
+                        v = v.strip() if k not in ("password_commands", "switch_pre_commands") else v
+                    self.settings[k] = v
+            self.save_settings()
+
+    def problems(self):
+        s, p = self.settings, []
+        if not self.secrets["new_password"]:
+            p.append("New AP password is not set")
+        if not s["controller_ip"] or not IPV4.fullmatch(s["controller_ip"]):
+            p.append("Controller IP is missing or invalid")
+        if not [i for i in s["images"] if i["url"]]:
+            p.append("No firmware image URL entered")
+        return p
+
+    def build_steps(self):
+        steps = []
+        for img in self.settings["images"]:
+            if img["url"]:
+                v = img.get("version") or version_from_url(img["url"])
+                steps.append({"kind": "upgrade", "url": img["url"], "version": v,
+                              "label": f"Upgrade to {v or img['url'].rsplit('/', 1)[-1]}"})
+        steps.append({"kind": "password", "label": "Change admin password"})
+        steps.append({"kind": "convert", "label": f"convert-aos-ap cap {self.settings['controller_ip']}"})
+        return steps
+
+    def ports(self):
+        return [p.strip() for p in re.split(r"[,\s]+", self.settings["switch_ports"]) if p.strip()]
+
+    # ---- switch polling
+    def query_switch(self):
+        s = self.settings
+        if not s["switch_host"]:
+            raise StepError("Switch IP is not set")
+        sh = Shell(s["switch_host"], s["switch_ssh_port"], s["switch_user"], self.secrets["switch_password"])
+        raw, found = [], []
+        try:
+            for c in s["switch_pre_commands"].splitlines():
+                if c.strip():
+                    sh.run(c.strip(), 15)
+            tmpl = s["lldp_command"]
+            if "{port}" in tmpl:
+                for p in self.ports():
+                    out, _ = sh.run(tmpl.replace("{port}", p), 60)
+                    raw.append(f"### {tmpl.replace('{port}', p)}\n{out}")
+                    for nb in parse_lldp(out, s["serial_regex"], forced_port=p):
+                        nb["port"] = p
+                        found.append(nb)
+            else:
+                out, _ = sh.run(tmpl, 90)
+                raw.append(out)
+                found = parse_lldp(out, s["serial_regex"])
+        finally:
+            sh.close()
+        return "\n\n".join(raw), found
+
+    def poll_switch(self):
+        try:
+            raw, found = self.query_switch()
+        except Exception as e:
+            with self.lock:
+                self.switch = {"ok": False, "msg": self.mask(f"{type(e).__name__}: {e}"), "at": now(),
+                               "raw": self.switch.get("raw", "")}
+            return None
+        watched = self.ports()
+        view = {}
+        for p in watched:
+            nb = next((n for n in found if port_match(n["port"], p)), None)
+            view[p] = nb
+        with self.lock:
+            self.switch = {"ok": True, "msg": f"{len(found)} LLDP neighbor(s) seen", "at": now(), "raw": raw}
+            self.ports_view = view
+        for p, nb in view.items():
+            if nb and nb["mac"]:
+                self.on_neighbor(p, nb)
+        return raw, found
+
+    def _poll_loop(self):
+        while True:
+            self._poll_now.wait(timeout=max(5, int(self.settings.get("poll_interval") or 15)))
+            self._poll_now.clear()
+            if self.running and self.settings["switch_host"]:
+                try:
+                    self.poll_switch()
+                except Exception:
+                    self.event("poll error: " + traceback.format_exc().splitlines()[-1])
+
+    def new_record(self, mac, ip="", serial="", port=""):
+        rid = mac or f"ip-{ip}"
+        rec = {"id": rid, "mac": mac, "ip": ip, "serial": serial, "port": port, "name": "", "descr": "",
+               "version": "", "status": "new", "msg": "", "step": 0, "steps": [], "attempts": 0,
+               "pw_changed": False, "created": now(), "updated": now(), "finished": "", "tail": []}
+        self.records[rid] = rec
+        return rec
+
+    def on_neighbor(self, port, nb):
+        with self.lock:
+            rec = self.records.get(nb["mac"])
+            if not rec:
+                rec = self.new_record(nb["mac"], port=port)
+                self.log(rec, f"Detected on port {port}")
+            if nb["ip"]:
+                if rec["ip"] and rec["ip"] != nb["ip"]:
+                    self.log(rec, f"IP changed {rec['ip']} -> {nb['ip']}")
+                rec["ip"] = nb["ip"]
+            rec["port"] = port
+            rec["name"] = nb["name"] or rec["name"]
+            rec["descr"] = nb["descr"] or rec["descr"]
+            rec["last_seen"] = now()
+            if not rec["serial"]:
+                rec["serial"] = nb["serial"] or self.serials.get(nb["mac"], "")
+            if rec["status"] in ("new", "needs_info", "blocked"):
+                self.try_start(rec)
+            self.save()
+
+    def try_start(self, rec):
+        with self.lock:
+            if not self.running:
+                return False
+            if not rec["serial"] or not rec["ip"]:
+                missing = " and ".join(x for x, v in (("serial", rec["serial"]), ("IP", rec["ip"])) if not v)
+                if rec["status"] != "needs_info":
+                    self.log(rec, f"Need {missing} - enter it in the table", status="needs_info")
+                return False
+            p = self.problems()
+            if p:
+                if rec["status"] != "blocked":
+                    self.log(rec, "Not started: " + "; ".join(p), status="blocked")
+                return False
+            t = self.workers.get(rec["id"])
+            if t and t.is_alive():
+                return False
+            rec["abort"] = False
+            rec["steps"] = self.build_steps()
+            rec["status"] = "working"
+            t = threading.Thread(target=self._worker, args=(rec["id"],), daemon=True)
+            self.workers[rec["id"]] = t
+            t.start()
+            return True
+
+    # ---- worker
+    def _check_abort(self, rec):
+        if rec.get("abort"):
+            raise Aborted()
+
+    def _sleep(self, rec, secs):
+        end = time.time() + secs
+        while time.time() < end:
+            self._check_abort(rec)
+            time.sleep(1)
+
+    def wait_up(self, rec, timeout=None, quiet=False):
+        timeout = timeout or self.settings["up_timeout"]
+        port = self.settings["ap_ssh_port"]
+        if tcp_ok(rec["ip"], port):
+            return
+        if not quiet:
+            self.log(rec, f"Waiting for AP to come up at {rec['ip']}", status="waiting")
+        start, ok = time.time(), 0
+        while time.time() - start < timeout:
+            self._check_abort(rec)
+            ok = ok + 1 if tcp_ok(rec["ip"], port) else 0
+            if ok >= 2:
+                self.log(rec, f"AP reachable after {int(time.time() - start)}s", status="working")
+                self._sleep(rec, self.settings["boot_grace"])  # let the CLI finish booting
+                return
+            time.sleep(3)
+        raise StepError(f"AP did not come back within {timeout}s")
+
+    def wait_down(self, rec, timeout):
+        port = self.settings["ap_ssh_port"]
+        start, bad = time.time(), 0
+        while time.time() - start < timeout:
+            self._check_abort(rec)
+            bad = bad + 1 if not tcp_ok(rec["ip"], port, timeout=1.5) else 0
+            if bad >= 2:
+                return True
+            time.sleep(1)
+        return False
+
+    def wait_reboot(self, rec, down_timeout=None):
+        self.log(rec, "Waiting for AP to reboot", status="rebooting")
+        if not self.wait_down(rec, down_timeout or self.settings["down_timeout"]):
+            return False
+        self.log(rec, "AP went down (rebooting)", status="rebooting")
+        self.wait_up(rec, quiet=True)
+        return True
+
+    def login(self, rec):
+        new = self.secrets["new_password"]
+        cands = [new, rec["serial"]] if rec.get("pw_changed") else [rec["serial"], new]
+        cands = [c for i, c in enumerate(cands) if c and c not in cands[:i]]
+        last = None
+        for attempt in range(3):
+            self._check_abort(rec)
+            for pw in cands:
+                try:
+                    sh = Shell(rec["ip"], self.settings["ap_ssh_port"], self.settings["ap_user"], pw)
+                    rec["pw_changed"] = (pw == new)
+                    return sh, pw
+                except AuthFailed as e:
+                    last = e
+                except (OSError, paramiko.SSHException, EOFError, StepError) as e:
+                    last = e
+                    break  # connection-level problem; wait and retry
+            self._sleep(rec, 20)
+        if isinstance(last, AuthFailed):
+            raise AuthFailed("Login failed with both the serial number and the new password")
+        raise StepError(f"Could not log in: {last}")
+
+    def show_version(self, sh, rec):
+        out, _ = sh.run("show version", 30)
+        m = re.search(r"Version\s+([\d.]+(?:_\d+)?)", out)
+        if m:
+            rec["version"] = m.group(1)
+        return out
+
+    def step_upgrade(self, rec, st):
+        sh, _ = self.login(rec)
+        try:
+            ver = self.show_version(sh, rec)
+            if st["version"] and st["version"] in ver:
+                self.log(rec, f"Already running {st['version']} - skipping")
+                return
+            cmd = self.settings["upgrade_command"].replace("{url}", st["url"])
+            self.log(rec, f"Running: {cmd}  (current version {rec['version'] or '?'})")
+            out, closed = sh.run(cmd, self.settings["upgrade_cmd_timeout"])
+            if out:
+                self.log(rec, "AP said: " + " | ".join(out.splitlines()[-6:]))
+            if not closed and ERRORS.search(out):
+                raise StepError("upgrade-image reported an error")
+        finally:
+            sh.close()
+        if not self.wait_reboot(rec):
+            raise StepError("AP never rebooted after upgrade-image")
+        if st["version"]:
+            sh, _ = self.login(rec)
+            try:
+                ver = self.show_version(sh, rec)
+            finally:
+                sh.close()
+            if st["version"] not in ver:
+                raise StepError(f"After reboot AP reports {rec['version'] or 'unknown'}, expected {st['version']}")
+            self.log(rec, f"Verified version {st['version']}")
+
+    def step_password(self, rec):
+        new = self.secrets["new_password"]
+        sh, pw = self.login(rec)
+        try:
+            if pw == new:
+                self.log(rec, "New password already active - skipping")
+                return
+            for line in self.settings["password_commands"].splitlines():
+                if not line.strip():
+                    continue
+                cmd = line.strip().replace("{password}", new)
+                out, closed = sh.run(cmd, 60)
+                self.log(rec, f"> {cmd}" + (f"  => {out.splitlines()[-1]}" if out else ""))
+                if closed:
+                    break
+                if ERRORS.search(out):
+                    raise StepError(f"'{self.mask(cmd)}' returned an error: {out[-200:]}")
+        finally:
+            sh.close()
+        rec["pw_changed"] = True
+        # Settings changes often trigger a reboot; give it a chance to go down.
+        settle = self.settings["settle_after_password"]
+        self.log(rec, f"Password applied; watching {settle}s for a reboot", status="rebooting")
+        if self.wait_down(rec, settle):
+            self.log(rec, "AP rebooted after password change")
+            self.wait_up(rec, quiet=True)
+        sh, pw = self.login(rec)
+        sh.close()
+        if pw != new:
+            raise StepError("Password change did not stick (serial number still works)")
+        self.log(rec, "Verified login with new password")
+
+    def step_convert(self, rec):
+        ctrl = self.settings["controller_ip"]
+        cmd = self.settings["convert_command"].replace("{controller}", ctrl)
+        sh, _ = self.login(rec)
+        try:
+            self.log(rec, f"Running: {cmd}")
+            out, closed = sh.run(cmd, 120)
+            if out:
+                self.log(rec, "AP said: " + " | ".join(out.splitlines()[-6:]))
+            if not closed and ERRORS.search(out):
+                raise StepError("convert-aos-ap reported an error")
+        finally:
+            sh.close()
+        if not self.settings["wait_after_convert"]:
+            return
+        if self.wait_reboot(rec):
+            self.log(rec, "AP is back up after conversion - it should now show on the controller")
+        else:
+            # Never re-send convert blindly: it may already be converting.
+            raise NoRetry("convert-aos-ap was accepted but no reboot was seen. Check the controller; "
+                          "if the AP is there press 'Mark done', otherwise 'Retry'.")
+
+    def _worker(self, rid):
+        rec = self.records[rid]
+        steps = rec["steps"]
+        try:
+            self.log(rec, f"Starting at step {rec['step'] + 1}/{len(steps)}", status="working")
+            while rec["step"] < len(steps):
+                st = steps[rec["step"]]
+                if not self.running:
+                    self.log(rec, "Paused (global pause)", status="paused")
+                    return
+                self._check_abort(rec)
+                self.log(rec, f"Step {rec['step'] + 1}/{len(steps)}: {st['label']}", status="working")
+                try:
+                    self.wait_up(rec)
+                    if st["kind"] == "upgrade":
+                        self.step_upgrade(rec, st)
+                    elif st["kind"] == "password":
+                        self.step_password(rec)
+                    elif st["kind"] == "convert":
+                        self.step_convert(rec)
+                    with self.lock:
+                        rec["step"] += 1
+                        rec["attempts"] = 0
+                        self.save()
+                except (Aborted, AuthFailed, NoRetry):
+                    raise
+                except Exception as e:
+                    rec["attempts"] += 1
+                    detail = f"{type(e).__name__}: {e}"
+                    if rec["attempts"] >= self.settings["max_attempts"]:
+                        self.log(rec, f"FAILED step {rec['step'] + 1} after {rec['attempts']} attempts: {detail}",
+                                 status="error")
+                        return
+                    self.log(rec, f"Attempt {rec['attempts']} hit a problem ({detail}); retrying", status="waiting")
+                    self._sleep(rec, 10)
+            rec["finished"] = now()
+            self.log(rec, "DONE - unplug this AP and connect the next one", status="done")
+        except Aborted:
+            self.log(rec, "Stopped by user", status="paused")
+        except (AuthFailed, NoRetry) as e:
+            self.log(rec, f"FAILED: {e}", status="error")
+        except Exception as e:
+            self.log(rec, f"FAILED (unexpected): {type(e).__name__}: {e}", status="error")
+            self.event(traceback.format_exc())
+
+    # ---- actions
+    def start(self):
+        with self.lock:
+            self.running = True
+            self.event("Started")
+            for r in self.records.values():
+                if r["status"] in ("new", "needs_info", "blocked"):
+                    self.try_start(r)
+        self._poll_now.set()
+
+    def pause(self):
+        self.running = False
+        self.event("Paused: APs finish their current step, nothing new starts")
+
+    def ap_action(self, rid, action, data):
+        with self.lock:
+            rec = self.records.get(rid)
+            if not rec:
+                raise KeyError("unknown AP")
+            if action == "resume":
+                rec["attempts"] = 0
+                rec["status"] = "new"
+                if not self.try_start(rec):
+                    return "Not started (is the program Started? serial/IP set?)"
+            elif action == "restart":
+                if self._alive(rid):
+                    return "Stop it first"
+                rec.update(step=0, attempts=0, status="new", finished="")
+                self.log(rec, "Reset to step 1")
+                self.try_start(rec)
+            elif action == "stop":
+                rec["abort"] = True
+                if not self._alive(rid):
+                    rec["status"] = "paused"
+            elif action == "done":
+                if self._alive(rid):
+                    return "Stop it first"
+                self.log(rec, "Marked done by user", status="done")
+            elif action == "forget":
+                if self._alive(rid):
+                    return "Stop it first"
+                del self.records[rid]
+            elif action == "set":
+                for k in ("serial", "ip"):
+                    if data.get(k) is not None:
+                        rec[k] = data[k].strip()
+                if rec["serial"] and rec["mac"]:
+                    self.serials[rec["mac"]] = rec["serial"]
+                    self._dump(SERIALS_FILE, self.serials)
+                if rec["status"] in ("needs_info", "new", "blocked"):
+                    rec["status"] = "new"
+                    self.try_start(rec)
+            self.save()
+        return "ok"
+
+    def _alive(self, rid):
+        t = self.workers.get(rid)
+        return bool(t and t.is_alive())
+
+    def add_manual(self, data):
+        mac = norm_mac(data.get("mac", ""))
+        ip = (data.get("ip") or "").strip()
+        if not IPV4.fullmatch(ip):
+            raise ValueError("Enter a valid IP")
+        with self.lock:
+            rid = mac or f"ip-{ip}"
+            rec = self.records.get(rid) or self.new_record(mac, ip=ip, port="manual")
+            rec["ip"] = ip
+            rec["serial"] = (data.get("serial") or rec["serial"]).strip()
+            self.log(rec, "Added manually")
+            self.try_start(rec)
+            self.save()
+
+    def import_serials(self, text):
+        n = 0
+        for row in csv.reader(io.StringIO(text)):
+            if len(row) < 2:
+                continue
+            a, b = row[0].strip(), row[1].strip()
+            mac, serial = (norm_mac(a), b) if norm_mac(a) else (norm_mac(b), a)
+            if mac and serial:
+                self.serials[mac] = serial
+                n += 1
+        with self.lock:
+            self._dump(SERIALS_FILE, self.serials)
+            for r in self.records.values():
+                if not r["serial"] and r["mac"] in self.serials:
+                    r["serial"] = self.serials[r["mac"]]
+                    if r["status"] == "needs_info":
+                        r["status"] = "new"
+                        self.try_start(r)
+            self.save()
+        return n
+
+    def state(self):
+        with self.lock:
+            recs = []
+            for r in self.records.values():
+                d = {k: v for k, v in r.items() if k != "steps"}
+                d["total"] = len(r.get("steps") or []) or len(self.build_steps())
+                d["step_label"] = (r["steps"][r["step"]]["label"]
+                                   if r.get("steps") and r["step"] < len(r["steps"]) else "")
+                d["alive"] = self._alive(r["id"])
+                recs.append(d)
+            return {"running": self.running, "settings": self.public_settings(), "problems": self.problems(),
+                    "switch": {k: v for k, v in self.switch.items() if k != "raw"}, "ports": self.ports_view,
+                    "records": recs, "events": self.events[-60:], "serial_count": len(self.serials),
+                    "steps": self.build_steps()}
+
+    def export_csv(self):
+        f = io.StringIO()
+        w = csv.writer(f)
+        w.writerow(["mac", "serial", "ip", "port", "status", "step", "version", "created", "finished", "message"])
+        for r in self.records.values():
+            w.writerow([r["mac"], r["serial"], r["ip"], r["port"], r["status"], r["step"], r["version"],
+                        r["created"], r["finished"], r["msg"]])
+        return f.getvalue()
+
+
+# --------------------------------------------------------------------------- HTTP
+ENGINE = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        if not isinstance(body, (bytes, str)):
+            body = json.dumps(body)
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            with open(os.path.join(STATIC, "index.html"), "rb") as f:
+                return self._send(200, f.read(), "text/html; charset=utf-8")
+        if path == "/api/state":
+            return self._send(200, ENGINE.state())
+        if path == "/api/switch_raw":
+            return self._send(200, {"raw": ENGINE.switch.get("raw", "")})
+        if path == "/api/export.csv":
+            body = ENGINE.export_csv().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv")
+            self.send_header("Content-Disposition", "attachment; filename=ap_results.csv")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
+        m = re.fullmatch(r"/api/ap/([^/]+)/log", path)
+        if m:
+            p = os.path.join(LOGS, m.group(1).replace(":", "") + ".log")
+            txt = open(p, encoding="utf-8").read() if os.path.exists(p) else "(no log yet)"
+            return self._send(200, txt, "text/plain; charset=utf-8")
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            data = {}
+        try:
+            if path == "/api/settings":
+                ENGINE.update_settings(data)
+                return self._send(200, {"ok": True})
+            if path == "/api/start":
+                ENGINE.start()
+                return self._send(200, {"ok": True})
+            if path == "/api/pause":
+                ENGINE.pause()
+                return self._send(200, {"ok": True})
+            if path == "/api/test_switch":
+                raw, found = ENGINE.query_switch()
+                return self._send(200, {"ok": True, "raw": raw, "neighbors": found, "ports": ENGINE.ports()})
+            if path == "/api/poll":
+                ENGINE._poll_now.set()
+                return self._send(200, {"ok": True})
+            if path == "/api/add":
+                ENGINE.add_manual(data)
+                return self._send(200, {"ok": True})
+            if path == "/api/serials":
+                return self._send(200, {"ok": True, "imported": ENGINE.import_serials(data.get("csv", ""))})
+            m = re.fullmatch(r"/api/ap/([^/]+)/(\w+)", path)
+            if m:
+                return self._send(200, {"ok": True, "msg": ENGINE.ap_action(m.group(1), m.group(2), data)})
+        except Exception as e:
+            return self._send(400, {"ok": False, "error": ENGINE.mask(f"{type(e).__name__}: {e}")})
+        self._send(404, {"error": "not found"})
+
+
+def main():
+    global ENGINE
+    ap = argparse.ArgumentParser(description="Aruba AP batch provisioner")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 to allow other PCs)")
+    ap.add_argument("--port", type=int, default=8080)
+    a = ap.parse_args()
+    ENGINE = Engine()
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    print(f"AP provisioner running: http://{'127.0.0.1' if a.host == '0.0.0.0' else a.host}:{a.port}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

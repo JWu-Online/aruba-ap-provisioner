@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""
+Fake lab for testing the provisioner without real hardware.
+
+  Switch : 127.0.0.1:2222  user sw / pass sw   (prompt "lab-sw#")
+  AP 1   : 127.0.0.11:2200 on port Gi1/0/1  serial shown in LLDP
+  AP 2   : 127.0.0.12:2200 on port Gi1/0/2  serial NOT in LLDP (enter by hand)
+
+APs reboot (stop answering SSH for REBOOT seconds) after upgrade-image,
+after "commit apply", and after convert-aos-ap -- like the real ones.
+In the provisioner set AP SSH port = 2200.
+"""
+import socket
+import threading
+import time
+
+import paramiko
+
+REBOOT = 8
+HOSTKEY = paramiko.RSAKey.generate(2048)
+
+
+class Srv(paramiko.ServerInterface):
+    def __init__(self, check):
+        self.check, self.shell = check, threading.Event()
+
+    def get_allowed_auths(self, u):
+        return "password"
+
+    def check_auth_password(self, u, p):
+        return paramiko.AUTH_SUCCESSFUL if self.check(u, p) else paramiko.AUTH_FAILED
+
+    def check_channel_request(self, kind, cid):
+        return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+    def check_channel_pty_request(self, *a):
+        return True
+
+    def check_channel_shell_request(self, ch):
+        self.shell.set()
+        return True
+
+
+class Device:
+    def __init__(self, ip, port, name):
+        self.ip, self.port, self.name = ip, port, name
+        self.down_until = 0
+        self.conns = []
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def reboot(self):
+        print(f"[{self.name}] REBOOTING for {REBOOT}s")
+        self.down_until = time.time() + REBOOT
+        for t in list(self.conns):
+            try:
+                t.close()
+            except Exception:
+                pass
+
+    def listen(self):
+        while True:
+            if time.time() < self.down_until:
+                time.sleep(0.5)
+                continue
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((self.ip, self.port))
+            s.listen(5)
+            s.settimeout(0.5)
+            while time.time() >= self.down_until:
+                try:
+                    c, _ = s.accept()
+                except socket.timeout:
+                    continue
+                threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+            s.close()
+
+    def serve(self, sock):
+        t = paramiko.Transport(sock)
+        t.add_server_key(HOSTKEY)
+        srv = Srv(self.check)
+        try:
+            t.start_server(server=srv)
+        except Exception:
+            return
+        ch = t.accept(20)
+        if not ch or not srv.shell.wait(10):
+            t.close()
+            return
+        self.conns.append(t)
+        try:
+            self.session(ch)
+        except Exception as e:
+            pass
+        finally:
+            if t in self.conns:
+                self.conns.remove(t)
+            t.close()
+
+    def readline(self, ch):
+        buf = ""
+        while True:
+            d = ch.recv(1)
+            if not d:
+                raise EOFError
+            c = d.decode(errors="ignore")
+            if c in "\r\n":
+                ch.send("\r\n")
+                return buf
+            buf += c
+            ch.send(c)
+
+    def session(self, ch):
+        ch.send(f"\r\nWelcome to {self.name}\r\n")
+        while True:
+            ch.send(self.prompt())
+            line = self.readline(ch).strip()
+            if line:
+                self.handle(ch, line)
+
+
+class Switch(Device):
+    def __init__(self, aps):
+        self.aps = aps
+        super().__init__("127.0.0.1", 2222, "lab-sw")
+
+    def check(self, u, p):
+        return u == "sw" and p == "sw"
+
+    def prompt(self):
+        return "lab-sw#"
+
+    def handle(self, ch, line):
+        if line.startswith("show lldp neighbors"):
+            out = ["Capability codes: ...", ""]
+            for ap in self.aps:
+                out += ["------------------------------------------------",
+                        f"Local Intf: {ap.swport}", f"Chassis id: {ap.mac_cisco}", f"Port id: {ap.mac_cisco}",
+                        "Port Description: eth0", f"System Name: {ap.mac}", "", "System Description: ",
+                        f"ArubaOS (MODEL: 725), Version {ap.version}", ""]
+                if ap.serial_in_lldp:
+                    out.append(f"Serial Number: {ap.serial}")
+                out += ["Time remaining: 101 seconds", "System Capabilities: B,W", "Enabled Capabilities: W",
+                        "Management Addresses:", f"    IP: {ap.ip}", ""]
+            out.append(f"Total entries displayed: {len(self.aps)}")
+            ch.send("\r\n".join(out) + "\r\n")
+        elif line in ("no page", "terminal length 0"):
+            pass
+        else:
+            ch.send("% Invalid input detected\r\n")
+
+
+class AP(Device):
+    def __init__(self, ip, swport, mac, serial, serial_in_lldp):
+        self.swport, self.mac, self.serial, self.serial_in_lldp = swport, mac, serial, serial_in_lldp
+        h = mac.replace(":", "")
+        self.mac_cisco = f"{h[0:4]}.{h[4:8]}.{h[8:12]}"
+        self.version, self.password, self.pending_pw = "10.4.1.0", serial, None
+        self.mode, self.converted = "", False
+        super().__init__(ip, 2200, mac)
+
+    def check(self, u, p):
+        return u == "admin" and p == self.password
+
+    def prompt(self):
+        return f"{self.mac}{self.mode}# "
+
+    def handle(self, ch, line):
+        if line == "show version":
+            ch.send(f"Aruba Operating System Software.\r\nArubaOS (MODEL: 725), Version {self.version}\r\n")
+        elif line.startswith("upgrade-image "):
+            url = line.split(None, 1)[1]
+            import re
+            m = re.search(r"_(\d+\.\d+\.\d+\.\d+)_", url)
+            if not m:
+                ch.send("Error: bad url\r\n")
+                return
+            ch.send("Downloading image... 10% 50% 100%\r\nUpgrading flash... done. Rebooting.\r\n")
+            time.sleep(2)
+            self.version = m.group(1)
+            self.reboot()
+        elif line == "configure terminal":
+            self.mode = "(config)"
+        elif line.startswith("mgmt-user admin ") and self.mode:
+            self.pending_pw = line.split(None, 2)[2]
+        elif line == "end":
+            self.mode = ""
+        elif line == "commit apply":
+            if self.pending_pw:
+                self.password = self.pending_pw
+                ch.send("committing configuration...\r\nconfiguration committed.\r\n")
+                time.sleep(1)
+                self.reboot()  # the annoying part
+        elif line.startswith("convert-aos-ap cap "):
+            ch.send("This will reboot the AP. Do you want to continue (y/n)? ")
+            ans = self.readline(ch).strip()
+            if ans.lower().startswith("y"):
+                self.converted = True
+                ch.send("Converting...\r\n")
+                time.sleep(1)
+                self.reboot()
+        else:
+            ch.send("% Invalid input detected\r\n")
+
+
+if __name__ == "__main__":
+    aps = [AP("127.0.0.11", "Gi1/0/1", "f0:5c:19:aa:00:01", "CNK1AA0001", True),
+           AP("127.0.0.12", "Gi1/0/2", "f0:5c:19:aa:00:02", "CNK1AA0002", False)]
+    Switch(aps)
+    print("Fake lab running. Switch 127.0.0.1:2222 (sw/sw). APs on .11 and .12 port 2200. Ctrl+C to stop.")
+    while True:
+        time.sleep(5)
+        for ap in aps:
+            print(f"  {ap.mac}: version={ap.version} pw={'serial' if ap.password == ap.serial else 'NEW'} "
+                  f"converted={ap.converted} {'DOWN' if time.time() < ap.down_until else 'up'}")

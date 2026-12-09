@@ -1,0 +1,60 @@
+# Aruba AP Provisioner
+
+A small local web app that takes each Aruba AP through these steps:
+
+1. `upgrade-image <url>`: one step for each firmware URL you enter, in order
+2. Change the admin password (`configure terminal` / `mgmt-user admin <pw>` / `end` / `commit apply`)
+3. `convert-aos-ap cap <controller IP>`
+
+It finds APs by SSHing to the switch and running `show lldp neighbors detail` on the port(s) you name. It logs in as `admin` with the serial number as the password.
+
+## Handling reboots
+
+Each AP's progress is saved by MAC address, and DHCP gives it the same IP every time. After each command the program does the following:
+
+- Watches SSH on the AP until it goes down and comes back.
+- Logs in again, trying both the serial number and the new password.
+- Checks that the step worked: `show version` shows the expected firmware, or the new password works.
+- Moves on to the next step.
+
+If a step fails, it waits and tries again, up to *Attempts per step*. Steps that are already done get skipped. For example, an AP that already runs the target version skips that upgrade.
+
+The one step it never repeats on its own is `convert-aos-ap`. If it can't see the reboot after that command, the AP is marked as failed with a note to check the controller. If the AP is there, press **Mark done**.
+
+## Run it
+
+Double-click `run.bat`. On first run it installs Python's `paramiko` package. Then open http://127.0.0.1:8080.
+
+To let other PCs on the network use it: `run.bat --host 0.0.0.0`.
+
+## Daily use
+
+1. Fill in the switch IP, login, the port(s) the APs plug into, the firmware URL(s), the new password and the controller IP.
+2. Press **Save & test switch**. A table shows what was parsed from LLDP: port, MAC, IP and serial. Check that the serial column is filled in.
+3. Press **Start** and plug in an AP. When the port card turns green ("Done — swap in the next AP"), plug in the next one. You can list several ports, separated by commas, to do several APs at once.
+
+If LLDP doesn't show the serial, the AP shows as **Needs info**. Click **Edit** to type it in, or paste a `MAC,serial` list under *Extras*.
+
+Passwords are kept only in memory and never written to disk. After restarting the program, enter them again and press **Retry** on any AP that was mid-way. The rest of the progress is in `data/state.json`. Each AP's full log is in `data/logs/`. Use **Download results CSV** for a summary.
+
+## Tuning
+
+- *Commands & AP login* lets you edit the upgrade, password and convert command templates. `{url}`, `{password}` and `{controller}` get filled in.
+- *Timing & retries* has the timeouts. The defaults allow 15 min for an AP to start rebooting after `upgrade-image` (that time includes the download) and 30 min to come back.
+- Yes/no prompts such as "continue (y/n)?" are answered with yes automatically.
+
+## Practice without hardware
+
+`fake_lab.py` runs a fake switch and two fake APs that reboot like real ones:
+
+```
+.venv\Scripts\python.exe fake_lab.py
+```
+
+Then use these settings:
+
+- Switch `127.0.0.1`, port `2222`, user and password `sw`
+- Ports `Gi1/0/1, Gi1/0/2`
+- AP SSH port `2200`
+
+Firmware URLs must contain a version, as in `..._10.8.1.2_97223.bin`. AP 2's serial is `CNK1AA0002`, which you enter by hand.
