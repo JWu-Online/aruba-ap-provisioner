@@ -310,6 +310,10 @@ async function act(id, a, data){
   try { const j = await api(`/api/ap/${encodeURIComponent(id)}/${a}`, data||{}); if (j.msg && j.msg!=="ok") toast(j.msg); refresh(); }
   catch(e){ toast(e.message,true); }
 }
+async function showRaw(){
+  const j = await api("/api/switch_raw");
+  showDlg("Raw output from the switch (last poll)", `<div class="help" style="margin-bottom:6px">Copy this and send it over if the AP isn't being picked up.</div><pre>${esc(j.raw||"(empty)")}</pre>`);
+}
 async function showLog(id){
   const t = await (await fetch(`/api/ap/${encodeURIComponent(id)}/log`)).text();
   showDlg(`Log — ${id}`, `<pre>${esc(t)}</pre>`); const p = $("dlgBody").querySelector("pre"); p.scrollTop = p.scrollHeight;
@@ -350,7 +354,16 @@ function render(st){
   const ports = (st.settings.switch_ports||"").split(/[,\s]+/).filter(Boolean);
   $("ports").innerHTML = ports.length ? ports.map(p=>{
     const nb = st.ports[p]; const r = nb && byMac[nb.mac];
-    if (!nb) return `<div class="port empty"><div class="p">${esc(p)}</div>${st.running?"Waiting for an AP…":"Press Start to watch this port"}</div>`;
+    if (!nb) {
+      const seen = (sw.seen||[]);
+      const hint = !sw.at ? "" : seen.length
+        ? `<div class="help" style="margin-top:6px">Last poll found nothing on <b>${esc(p)}</b>. LLDP neighbors it did see:<br>${
+            seen.map(n=>`<span class="mono">${esc(n.port)}</span> → ${esc(n.name||n.mac||"?")}${n.ip?" ("+esc(n.ip)+")":""}`).join("<br>")}<br>
+            If the AP is listed under a different port name, copy that name into <b>Port(s)</b>.</div>`
+        : `<div class="help" style="margin-top:6px">The last poll found no LLDP neighbors.</div>`;
+      return `<div class="port empty"><div class="p">${esc(p)}</div>${st.running?"Waiting for an AP…":"Press Start to watch this port"}${hint}
+        ${sw.at?`<div style="margin-top:6px"><button class="small" onclick="showRaw()">Show raw switch output</button></div>`:""}</div>`;
+    }
     const cls = r && r.status==="done" ? "done" : r && r.status==="error" ? "error" : "";
     const big = r && r.status==="done" ? "<b class='ok-t'>✓ Done — swap in the next AP</b>" :
                 r && r.status==="error" ? "<b class='err-t'>✕ Failed — see log</b>" : esc(r ? LABEL[r.status]||r.status : "");

@@ -623,7 +623,9 @@ class Engine:
             nb = next((n for n in found if port_match(n["port"], p)), None)
             view[p] = nb
         with self.lock:
-            self.switch = {"ok": True, "msg": f"{len(found)} LLDP neighbor(s) seen", "at": now(), "raw": raw}
+            self.switch = {"ok": True, "msg": f"{len(found)} LLDP neighbor(s) seen", "at": now(), "raw": raw,
+                           "seen": [{"port": n["port"] or "(no port found)", "mac": n["mac"], "ip": n["ip"],
+                                     "name": n["name"]} for n in found]}
             self.ports_view = view
         for p, nb in view.items():
             if nb and nb["mac"]:
