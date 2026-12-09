@@ -158,7 +158,8 @@ class Switch(Device):
                         f"System Name: {ap.mac}", "", "System Description:",
                         f"AOS-10 (MODEL: 725), Aruba AP, Version:{ap.version}_94048 SSR{ser}", "",
                         "Time remaining: 108 seconds", "System Capabilities: B,W", "Enabled Capabilities: W",
-                        "Management Addresses:", f"    IP: {ap.ip}",
+                        "Management Addresses:",
+                        f"    IP: {'169.254.1.1' if time.time() < ap.down_until + 6 else ap.ip}",
                         "Auto Negotiation - supported, enabled", "Vlan ID: - not advertised", ""]
             out.append(f"Total entries displayed: {n}")
             ch.send("\r\n".join(out) + "\r\n")

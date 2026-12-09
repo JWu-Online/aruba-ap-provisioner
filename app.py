@@ -27,7 +27,7 @@ import time
 import traceback
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import paramiko
 
@@ -96,6 +96,11 @@ def norm_mac(s):
 def version_from_url(url):
     m = re.search(r"_(\d+\.\d+\.\d+\.\d+)_\d+", url) or re.search(r"(\d+\.\d+\.\d+\.\d+)", url)
     return m.group(1) if m else ""
+
+
+def usable_ip(ip):
+    """False for addresses an AP shows while it has no DHCP lease yet."""
+    return bool(ip) and ip != "0.0.0.0" and not ip.startswith("169.254.")
 
 
 def tcp_ok(host, port, timeout=3.0):
@@ -448,9 +453,9 @@ def parse_lldp(text, serial_regex="", forced_port=None):
         if m:
             nb["descr"] = _first_line_after(b, m)
         mg = re.search(r"(?i)manag", b)
-        ips = [ip for ip in IPV4.findall(b[mg.start():] if mg else b) if ip != "0.0.0.0"]
+        ips = [ip for ip in IPV4.findall(b[mg.start():] if mg else b) if usable_ip(ip)]
         if not ips:
-            ips = [ip for ip in IPV4.findall(b) if ip != "0.0.0.0"]
+            ips = [ip for ip in IPV4.findall(b) if usable_ip(ip)]
         nb["ip"] = ips[0] if ips else ""
         if sre:
             m = sre.search(b)
@@ -691,10 +696,20 @@ class Engine:
             if not rec:
                 rec = self.new_record(nb["mac"], port=port)
                 self.log(rec, f"Detected on port {port}")
-            if nb["ip"]:
-                if rec["ip"] and rec["ip"] != nb["ip"]:
-                    self.log(rec, f"IP changed {rec['ip']} -> {nb['ip']}")
-                rec["ip"] = nb["ip"]
+            new_ip = nb["ip"] if usable_ip(nb["ip"]) else ""
+            if new_ip and new_ip != rec["ip"]:
+                if not usable_ip(rec["ip"]):
+                    rec["ip"] = new_ip
+                elif self._alive(rec["id"]):
+                    # Mid-job: LLDP can report odd addresses while the AP reboots.
+                    # Only switch if the old IP is dead and the new one answers SSH.
+                    port = self.settings["ap_ssh_port"]
+                    if not tcp_ok(rec["ip"], port, 2) and tcp_ok(new_ip, port, 2):
+                        self.log(rec, f"IP changed {rec['ip']} -> {new_ip} (old one stopped answering)")
+                        rec["ip"] = new_ip
+                else:
+                    self.log(rec, f"IP changed {rec['ip']} -> {new_ip}")
+                    rec["ip"] = new_ip
             rec["port"] = port
             rec["name"] = nb["name"] or rec["name"]
             rec["descr"] = nb["descr"] or rec["descr"]
@@ -798,7 +813,7 @@ class Engine:
             self._sleep(rec, 20)
         if isinstance(last, AuthFailed):
             raise AuthFailed("Login failed with both the serial number and the new password")
-        raise StepError(f"Could not log in: {last}")
+        raise StepError(f"Could not log in to {rec['ip']}: {type(last).__name__}: {last}")
 
     def show_version(self, sh, rec):
         out, _ = sh.run("show version", 30)
@@ -1092,7 +1107,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(body)
         m = re.fullmatch(r"/api/ap/([^/]+)/log", path)
         if m:
-            p = os.path.join(LOGS, m.group(1).replace(":", "") + ".log")
+            p = os.path.join(LOGS, unquote(m.group(1)).replace(":", "") + ".log")
             txt = open(p, encoding="utf-8").read() if os.path.exists(p) else "(no log yet)"
             return self._send(200, txt, "text/plain; charset=utf-8")
         self._send(404, {"error": "not found"})
@@ -1127,7 +1142,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "imported": ENGINE.import_serials(data.get("csv", ""))})
             m = re.fullmatch(r"/api/ap/([^/]+)/(\w+)", path)
             if m:
-                return self._send(200, {"ok": True, "msg": ENGINE.ap_action(m.group(1), m.group(2), data)})
+                return self._send(200, {"ok": True, "msg": ENGINE.ap_action(unquote(m.group(1)), m.group(2), data)})
         except Exception as e:
             return self._send(400, {"ok": False, "error": ENGINE.mask(f"{type(e).__name__}: {e}")})
         self._send(404, {"error": "not found"})
