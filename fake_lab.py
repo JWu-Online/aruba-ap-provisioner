@@ -220,6 +220,7 @@ class AP(Device):
         self.mode, self.converted = "", False
         self.stuck_on_instant, self.stuck = False, False
         self.plugged, self.poe = True, True
+        self.stubborn = bool(os.environ.get("LAB_STUBBORN"))  # nag never clears; AP joins controller by itself
         self.nag = False  # Instant: "change default password" until mgmt-user + commit apply
         super().__init__(ip, 2200, mac)
 
@@ -294,7 +295,7 @@ class AP(Device):
                 return
             if self.pending_pw:
                 self.password = self.pending_pw
-                self.nag = False
+                self.nag = self.nag and self.stubborn  # real 8.13 APs kept nagging
                 ch.send("committing configuration...\r\nconfiguration committed.\r\n")
                 time.sleep(1)
                 self.reboot()  # the annoying part
@@ -428,6 +429,12 @@ if __name__ == "__main__":
                     ap = AP(f"127.0.0.{10 + n}", c[1], f"f0:5c:19:aa:00:{n:02x}", f"CNK1AA{n:04d}", True)
                     aps.append(ap)
                     print(f"[lab] new AP {ap.mac} ({ap.ip}) plugged into {c[1]}")
+        for ap in aps:
+            if (ap.stubborn and ap.version.startswith("8.") and not ap.converted
+                    and time.time() > ap.down_until + 75):
+                print(f"[{ap.name}] joined the controller by itself")
+                ap.converted = True
+                ap.reboot()
         if tick % 5:
             continue
         for ap in aps:

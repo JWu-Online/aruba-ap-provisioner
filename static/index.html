@@ -141,6 +141,9 @@
       <label for="password_commands">Password change commands (one per line)</label>
       <textarea id="password_commands" rows="4"></textarea>
       <div class="help"><code>{password}</code> is replaced with the new password.</div>
+      <label><input type="checkbox" id="password_required"> Fail the AP if the password change doesn't take</label>
+      <div class="help">Off: a failed password change is only a warning and the AP carries on to convert
+        (the controller sets the password once it joins).</div>
       <label for="convert_command">Convert command</label>
       <input type="text" id="convert_command" class="mono">
       <label><input type="checkbox" id="wait_after_convert"> Wait for the AP to reboot after converting</label>
@@ -160,6 +163,8 @@
         <div><label for="max_attempts">Attempts per step</label><input type="number" id="max_attempts"></div>
         <div><label for="boot_grace">Wait after boot (s)</label><input type="number" id="boot_grace"></div>
       </div>
+      <label for="self_join_wait">If the AP reboots by itself while waiting to convert, wait this long for SSH before assuming it joined the controller (s)</label>
+      <input type="number" id="self_join_wait">
       <label for="convert_busy_wait">Keep retrying convert while AP is busy syncing (s)</label>
       <input type="number" id="convert_busy_wait">
     </details>
@@ -245,7 +250,7 @@
 const $ = id => document.getElementById(id);
 const FIELDS = ["switch_protocol","switch_host","switch_ssh_port","switch_user","switch_ports","lldp_command","switch_pre_commands",
   "serial_regex","poll_interval","ap_user","ap_ssh_port","upgrade_command","password_commands","controller_ip",
-  "convert_command","upgrade_cmd_timeout","down_timeout","up_timeout","settle_after_password","max_attempts","boot_grace","convert_busy_wait","stuck_after","power_off_seconds","power_off_commands","power_on_commands"];
+  "convert_command","upgrade_cmd_timeout","down_timeout","up_timeout","settle_after_password","max_attempts","boot_grace","convert_busy_wait","self_join_wait","stuck_after","power_off_seconds","power_off_commands","power_on_commands"];
 let loaded = false, lastStatus = {};
 
 function toast(t, bad){ const e=$("toast"); e.textContent=t; e.style.background=bad?"#8c1d22":"#1d2330";
@@ -291,6 +296,7 @@ function fillForm(s){
   FIELDS.forEach(k=>{ if ($(k)) $(k).value = s[k] ?? ""; });
   $("wait_after_convert").checked = !!s.wait_after_convert;
   $("one_instant_at_a_time").checked = !!s.one_instant_at_a_time;
+  $("password_required").checked = !!s.password_required;
   $("auto_power_cycle").checked = !!s.auto_power_cycle;
   $("images").innerHTML = ""; (s.images&&s.images.length?s.images:[{url:"",version:""}]).forEach((im,i)=>{
     const r = imgRow(i, im); $("images").appendChild(r);
@@ -310,6 +316,7 @@ function collect(){
   const d = {}; FIELDS.forEach(k=>d[k] = $(k).value);
   d.wait_after_convert = $("wait_after_convert").checked;
   d.one_instant_at_a_time = $("one_instant_at_a_time").checked;
+  d.password_required = $("password_required").checked;
   d.auto_power_cycle = $("auto_power_cycle").checked;
   d.images = images();
   d.switch_password = $("switch_password").value; d.new_password = p1;
@@ -436,7 +443,7 @@ function render(st){
     }
     return `<tr><td>${esc(r.port)}</td>
       <td class="mono">${esc(r.mac||"—")}<br>${esc(r.ip||"no IP")}</td>
-      <td class="mono">${esc(r.serial)||'<span class="err-t">missing</span>'}${r.pw_changed?'<div class="help">new pw active</div>':''}</td>
+      <td class="mono">${esc(r.serial)||'<span class="err-t">missing</span>'}${r.pw_warning?'<div class="help err-t">pw not changed</div>':r.pw_changed?'<div class="help">new pw active</div>':''}</td>
       <td style="min-width:150px">${Math.min(r.step, r.total)}/${r.total} ${r.step_label?"· "+esc(r.step_label):""}<div class="bar"><i style="width:${pct}%"></i></div>
         ${r.version?`<div class="help">running ${esc(r.version)}</div>`:""}</td>
       <td><span class="pill s-${esc(r.status)}">${esc(LABEL[r.status]||r.status)}</span><div class="msg">${esc(r.msg)}</div><div class="help">${esc(r.updated||"")}</div></td>

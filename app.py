@@ -61,6 +61,8 @@ DEFAULT_SETTINGS = {
     "wait_after_convert": True,
     "convert_busy_wait": 1800,
     # swarm avoidance / recovery
+    "password_required": False,
+    "self_join_wait": 600,
     "one_instant_at_a_time": True,
     "detect_unplug": True,
     "power_status_command": "show power inline",
@@ -1124,6 +1126,16 @@ class Engine:
         self.log(rec, "Verified: new password works and the AP no longer asks for it to be changed")
 
     def step_password(self, rec):
+        if self.settings["password_required"]:
+            return self._step_password(rec)
+        try:
+            self._step_password(rec)
+        except StepError as e:
+            rec["pw_warning"] = True
+            self.log(rec, f"WARNING: password change didn't take ({e}). Carrying on - the controller sets the "
+                          "password once the AP joins it.", status="working")
+
+    def _step_password(self, rec):
         new = self.secrets["new_password"]
         sh, pw = self.login(rec)
         try:
@@ -1159,7 +1171,8 @@ class Engine:
                         self.log(rec, "show upgrade: " + " | ".join(lines[:16]))
             finally:
                 sh.close()
-            if not closed and DEFAULT_PW_WARN.search(out) and pw_fixes < 2:
+            if (not closed and DEFAULT_PW_WARN.search(out) and pw_fixes < 2
+                    and self.settings["password_required"]):
                 # Instant refuses other operations until the default password is changed.
                 pw_fixes += 1
                 self.apply_password(rec, "AP refuses to convert until its default password is changed - "
@@ -1186,7 +1199,10 @@ class Engine:
                                   "convert. Press 'Retry' to try again.")
                 self.log(rec, "AP is busy (image/DRT sync after boot) - trying convert again in 60s",
                          status="waiting")
-                self._sleep(rec, 60)
+                if self.wait_down(rec, 60):
+                    if self._joined_by_itself(rec):
+                        return
+                    busy_since = None
                 continue
             if not closed and (ERRORS.search(out) or REFUSED.search(out)):
                 raise StepError("convert-aos-ap reported an error")
@@ -1203,6 +1219,20 @@ class Engine:
             # Never re-send convert blindly: it may already be converting.
             raise NoRetry("convert-aos-ap was accepted but no reboot was seen. Check the controller; "
                           "if the AP is there press 'Mark done', otherwise 'Retry'.")
+
+    def _joined_by_itself(self, rec):
+        """The AP rebooted without us sending convert. Often it is joining the controller by itself."""
+        wait = self.settings["self_join_wait"]
+        self.log(rec, f"AP rebooted on its own while waiting to convert - watching {wait}s to see if SSH "
+                      "comes back (if not, it has joined the controller)", status="rebooting")
+        try:
+            self.wait_up(rec, wait, quiet=True)
+            return False
+        except StepError:
+            rec["self_joined"] = True
+            self.log(rec, f"SSH didn't come back within {wait}s - the AP has most likely joined the controller "
+                          "by itself. Check it there.")
+            return True
 
     def _worker(self, rid):
         rec = self.records[rid]

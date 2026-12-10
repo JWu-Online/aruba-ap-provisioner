@@ -21,6 +21,12 @@ If a step fails, it waits and tries again, up to *Attempts per step*. Steps that
 
 The one step it never repeats on its own is `convert-aos-ap`. If it can't see the reboot after that command, the AP is marked as failed with a note to check the controller. If the AP is there, press **Mark done**.
 
+## Password change is optional
+
+Once an AP joins the controller, the controller sets its password. So by default, a password change that doesn't take is only a **warning**: the AP is marked "pw not changed" and carries on to convert. To make it an error again, tick **Fail the AP if the password change doesn't take** under *Commands & AP login*.
+
+Sometimes an AP joins the controller by itself while the program is waiting to retry convert. The program notices the reboot and waits up to 10 minutes for SSH to come back (you can change this under *Timing & retries*). If SSH doesn't come back, the AP has joined the controller, and the program marks it **Done**. Check it on the controller.
+
 ## Swapping APs
 
 Each poll also runs `show power inline` on the switch. Power stays on while an AP reboots, so a port with no power means the AP was unplugged.
