@@ -897,8 +897,12 @@ class Engine:
             sh.close()
         if not self.settings["wait_after_convert"]:
             return
-        if self.wait_reboot(rec):
-            self.log(rec, "AP is back up after conversion - it should now show on the controller")
+        # Once it joins the controller the AP no longer accepts SSH, so don't wait
+        # for SSH to come back: the reboot after convert is the success signal.
+        self.log(rec, "Waiting for AP to reboot into controller mode", status="rebooting")
+        if self.wait_down(rec, self.settings["down_timeout"]):
+            self.log(rec, "AP is rebooting to join the controller (it will update again and then show up "
+                          "there; SSH to it won't work after that)")
         else:
             # Never re-send convert blindly: it may already be converting.
             raise NoRetry("convert-aos-ap was accepted but no reboot was seen. Check the controller; "

@@ -142,7 +142,8 @@
       <div class="help"><code>{password}</code> is replaced with the new password.</div>
       <label for="convert_command">Convert command</label>
       <input type="text" id="convert_command" class="mono">
-      <label><input type="checkbox" id="wait_after_convert"> Wait for the AP to reboot and come back after converting</label>
+      <label><input type="checkbox" id="wait_after_convert"> Wait for the AP to reboot after converting</label>
+      <div class="help">The AP counts as done once it reboots. After it joins the controller it no longer accepts SSH, so the program doesn't wait for it to come back.</div>
     </details>
     <details>
       <summary>Timing &amp; retries</summary>

@@ -58,9 +58,13 @@ class Device:
             except Exception:
                 pass
 
+    def ssh_locked(self):
+        # A real AP stops accepting SSH once it has joined the controller.
+        return getattr(self, "converted", False)
+
     def listen(self):
         while True:
-            if time.time() < self.down_until:
+            if time.time() < self.down_until or self.ssh_locked():
                 time.sleep(0.5)
                 continue
             s = socket.socket()
@@ -68,7 +72,7 @@ class Device:
             s.bind((self.ip, self.port))
             s.listen(5)
             s.settimeout(0.5)
-            while time.time() >= self.down_until:
+            while time.time() >= self.down_until and not self.ssh_locked():
                 try:
                     c, _ = s.accept()
                 except socket.timeout:
