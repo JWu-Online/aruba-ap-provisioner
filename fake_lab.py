@@ -220,6 +220,7 @@ class AP(Device):
         self.mode, self.converted = "", False
         self.stuck_on_instant, self.stuck = False, False
         self.plugged, self.poe = True, True
+        self.nag = False  # Instant: "change default password" until mgmt-user + commit apply
         super().__init__(ip, 2200, mac)
 
     def check(self, u, p):
@@ -255,6 +256,9 @@ class AP(Device):
         return f"{self.mac}{self.mode}# "
 
     def handle(self, ch, line):
+        if self.nag and line not in ("configure terminal", "end", "exit", "commit apply") \
+                and not line.startswith("mgmt-user"):
+            ch.send("Please change default password to private ones before any other operator.\r\n")
         if line == "show version":
             ch.send(f"Aruba Operating System Software.\r\nArubaOS (MODEL: 725), Version {self.version}\r\n")
         elif line.startswith("upgrade-image "):
@@ -267,6 +271,7 @@ class AP(Device):
             ch.send("Downloading image... 10% 50% 100%\r\nUpgrading flash... done. Rebooting.\r\n")
             time.sleep(2)
             self.version = m.group(1)
+            self.nag = self.version.startswith("8.")
             if self.version.startswith("8.") and self.stuck_on_instant:
                 self.stuck = True  # swarm sync that never finishes until power-cycled
             self.reboot()
@@ -279,13 +284,15 @@ class AP(Device):
         elif line == "commit apply":
             if self.pending_pw:
                 self.password = self.pending_pw
+                self.nag = False
                 ch.send("committing configuration...\r\nconfiguration committed.\r\n")
                 time.sleep(1)
                 self.reboot()  # the annoying part
         elif line == "show upgrade":
             ch.send("Image Upgrade Progress\r\n----------------------\r\nMac  IP  AP Class  Status  Image Info\r\n"
                     f"{self.mac}  {self.ip}  Aquila  image-ok  image file\r\n")
-        elif line.startswith("convert-aos-ap cap ") and (time.time() < self.down_until + 30 or self.stuck):
+        elif line.startswith("convert-aos-ap cap ") and (time.time() < self.down_until + 30 or self.stuck
+                                                          or self.nag):
             # Real APs refuse for a while after booting Instant while they sync.
             ch.send("Image/drt upgrade or sync is in process.Could not convert now.\r\n")
         elif line.startswith("convert-aos-ap cap "):
@@ -374,6 +381,10 @@ if __name__ == "__main__":
     aps = [AP("127.0.0.11", "Gi1/0/1", "f0:5c:19:aa:00:01", "CNK1AA0001", True),
            AP("127.0.0.12", "Gi1/0/2", "f0:5c:19:aa:00:02", "CNK1AA0002", False)]
     aps[1].stuck_on_instant = True  # AP 2's swarm sync hangs until its PoE is cycled
+    if os.environ.get("LAB_AP2_AT_CONVERT"):
+        # AP 2 already downgraded and logged into once: new password works, but it still nags
+        aps[1].stuck_on_instant = False
+        aps[1].version, aps[1].password, aps[1].nag = "8.13.3.2", os.environ["LAB_AP2_AT_CONVERT"], True
     Switch(aps)
     TelnetSwitch(aps)
     print("Fake lab running. Switch SSH 127.0.0.1:2222 / telnet 127.0.0.1:2323 (sw/sw). APs on .11 and .12 port 2200. Ctrl+C to stop.")

@@ -84,6 +84,7 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]")
 MORE = re.compile(r"(--\s*More\s*--|<--- More --->|Press any key to continue|-- MORE --)", re.I)
 CONFIRM = re.compile(r"(\(y/n\)|\[y/n\]|\(yes/no\)|\[yes/no\]|continue\s*\?)[^\n]{0,20}$", re.I)
 PROMPT = re.compile(r"^[\w\-.:/()@\[\]~ ]{1,80}[#>$]$")
+DEFAULT_PW_WARN = re.compile(r"change (the )?default password", re.I)
 BUSY = re.compile(r"(in process|in progress|busy|try again later|not convert now|please wait)", re.I)
 REFUSED = re.compile(r"(could not|cannot|can't|not allowed|not supported|aborted)", re.I)
 ERRORS = re.compile(
@@ -1064,23 +1065,28 @@ class Engine:
                 raise StepError(f"After reboot AP reports {rec['version'] or 'unknown'}, expected {st['version']}")
             self.log(rec, f"Verified version {st['version']}")
 
-    def step_password(self, rec):
+    def _send_password_cmds(self, rec, sh):
         new = self.secrets["new_password"]
-        sh, pw = self.login(rec)
+        for line in self.settings["password_commands"].splitlines():
+            if not line.strip():
+                continue
+            cmd = line.strip().replace("{password}", new)
+            out, closed = sh.run(cmd, 60)
+            body = "\n".join(ln for ln in out.splitlines() if not DEFAULT_PW_WARN.search(ln))
+            self.log(rec, f"> {cmd}" + (f"  => {body.splitlines()[-1]}" if body.strip() else ""))
+            if closed:
+                break
+            if ERRORS.search(body):
+                raise StepError(f"'{self.mask(cmd)}' returned an error: {body[-200:]}")
+
+    def apply_password(self, rec, reason=""):
+        """Run the password commands, wait out a possible reboot, and verify."""
+        new = self.secrets["new_password"]
+        sh, _ = self.login(rec)
         try:
-            if pw == new:
-                self.log(rec, "New password already active - skipping")
-                return
-            for line in self.settings["password_commands"].splitlines():
-                if not line.strip():
-                    continue
-                cmd = line.strip().replace("{password}", new)
-                out, closed = sh.run(cmd, 60)
-                self.log(rec, f"> {cmd}" + (f"  => {out.splitlines()[-1]}" if out else ""))
-                if closed:
-                    break
-                if ERRORS.search(out):
-                    raise StepError(f"'{self.mask(cmd)}' returned an error: {out[-200:]}")
+            if reason:
+                self.log(rec, reason)
+            self._send_password_cmds(rec, sh)
         finally:
             sh.close()
         rec["pw_changed"] = True
@@ -1091,16 +1097,36 @@ class Engine:
             self.log(rec, "AP rebooted after password change")
             self.wait_up(rec, quiet=True)
         sh, pw = self.login(rec)
-        sh.close()
+        try:
+            probe, _ = sh.run("show version", 30)
+        finally:
+            sh.close()
         if pw != new:
             raise StepError("Password change did not stick (serial number still works)")
-        self.log(rec, "Verified login with new password")
+        if DEFAULT_PW_WARN.search(probe):
+            raise StepError("AP still says to change the default password after the password commands - "
+                            "check the password commands under 'Commands & AP login'")
+        self.log(rec, "Verified: new password works and the AP no longer asks for it to be changed")
+
+    def step_password(self, rec):
+        new = self.secrets["new_password"]
+        sh, pw = self.login(rec)
+        try:
+            probe, _ = sh.run("show version", 30)
+        finally:
+            sh.close()
+        warned = bool(DEFAULT_PW_WARN.search(probe))
+        if pw == new and not warned:
+            self.log(rec, "New password already active - skipping")
+            return
+        self.apply_password(rec, "AP says its default password must be changed - applying the password commands"
+                            if warned else "")
 
     def step_convert(self, rec):
         ctrl = self.settings["controller_ip"]
         cmd = self.settings["convert_command"].replace("{controller}", ctrl)
         deadline = time.time() + self.settings["convert_busy_wait"]
-        busy_since, cycles = None, 0
+        busy_since, cycles, pw_fixes = None, 0, 0
         while True:
             self.wait_up(rec)
             up = ""
@@ -1118,6 +1144,13 @@ class Engine:
                         self.log(rec, "show upgrade: " + " | ".join(lines[:16]))
             finally:
                 sh.close()
+            if not closed and DEFAULT_PW_WARN.search(out) and pw_fixes < 2:
+                # Instant refuses other operations until the default password is changed.
+                pw_fixes += 1
+                self.apply_password(rec, "AP refuses to convert until its default password is changed - "
+                                         "applying the password commands first")
+                busy_since = None
+                continue
             if not closed and BUSY.search(out):
                 # e.g. "Image/drt upgrade or sync is in process.Could not convert now."
                 busy_since = busy_since or time.time()
