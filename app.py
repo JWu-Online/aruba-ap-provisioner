@@ -62,6 +62,8 @@ DEFAULT_SETTINGS = {
     "convert_busy_wait": 1800,
     # swarm avoidance / recovery
     "one_instant_at_a_time": True,
+    "detect_unplug": True,
+    "power_status_command": "show power inline",
     "auto_power_cycle": True,
     "stuck_after": 600,
     "power_off_seconds": 10,
@@ -519,6 +521,18 @@ def port_match(a, b):
     return bool(ta and tb and ta.group() == tb.group())
 
 
+def parse_power(text, ports):
+    """Per watched port: True if PoE is delivering power, False if not, None if not in the output."""
+    res = {p: None for p in ports}
+    for ln in ANSI.sub("", text).replace("\r", "").splitlines():
+        t = ln.split()
+        if len(t) >= 3:
+            for p in ports:
+                if port_match(t[0], p):
+                    res[p] = t[2].lower() == "on"
+    return res
+
+
 # --------------------------------------------------------------------------- engine
 class Engine:
     def __init__(self):
@@ -542,6 +556,9 @@ class Engine:
         self.gate_lock = threading.Lock()
         self.pc_lock = threading.Lock()
         self.last_power_cycle = 0.0
+        self.port_power = {}      # port -> True (PoE on) / False (off) / None (unknown)
+        self.port_off_count = {}  # consecutive polls with PoE off
+        self.pc_until = {}        # port -> time until which PoE-off is our own power-cycle
         threading.Thread(target=self._poll_loop, daemon=True).start()
 
     # ---- persistence
@@ -699,6 +716,12 @@ class Engine:
                             nb["port"] = p
                             found = [n for n in found if not (n["mac"] and n["mac"] == nb["mac"])]
                             found.append(nb)
+            if s["detect_unplug"] and s["power_status_command"].strip() and self.ports():
+                out, _ = sh.run(s["power_status_command"].strip(), 60)
+                raw.append(f"### {s['power_status_command'].strip()}\n{out}")
+                power = parse_power(out, self.ports())
+                with self.lock:
+                    self.port_power = power
         finally:
             sh.close()
         return "\n\n".join(raw), found
@@ -724,7 +747,42 @@ class Engine:
         for p, nb in view.items():
             if nb and nb["mac"]:
                 self.on_neighbor(p, nb)
+        if self.settings["detect_unplug"]:
+            for p in watched:
+                if self.port_power.get(p) is False and time.time() > self.pc_until.get(p, 0):
+                    self.port_off_count[p] = self.port_off_count.get(p, 0) + 1
+                else:
+                    self.port_off_count[p] = 0
+                if self.port_off_count[p] == 2:  # two polls in a row: really unplugged
+                    self.on_unplug(p)
         return raw, found
+
+    def _mark_unplugged(self, r, port):
+        with self.lock:
+            if r["status"] == "done":
+                if not r.get("unplugged"):
+                    r["unplugged"] = True
+                    self.log(r, f"Unplugged from {port}")
+                return
+            if r["status"] == "unplugged":
+                return
+            r["in_instant"] = False
+            r["unplugged"] = True
+            if self._alive(r["id"]):
+                r["abort"], r["abort_reason"] = True, "unplugged"
+                self.log(r, f"Unplugged from {port} before finishing - stopping. Plug it back in to resume "
+                            f"at step {r['step'] + 1}")
+            else:
+                self.log(r, f"Unplugged from {port} - plug it back in to resume at step {r['step'] + 1}",
+                         status="unplugged")
+
+    def on_unplug(self, port):
+        with self.lock:
+            for r in list(self.records.values()):
+                if r.get("port") == port and not r.get("unplugged"):
+                    self._mark_unplugged(r, port)
+            self.ports_view[port] = None
+            self.save()
 
     def _poll_loop(self):
         while True:
@@ -746,10 +804,19 @@ class Engine:
 
     def on_neighbor(self, port, nb):
         with self.lock:
+            # A different AP on this port means the previous one was unplugged.
+            for r in list(self.records.values()):
+                if r.get("port") == port and r["mac"] != nb["mac"] and not r.get("unplugged"):
+                    self._mark_unplugged(r, port)
             rec = self.records.get(nb["mac"])
             if not rec:
                 rec = self.new_record(nb["mac"], port=port)
                 self.log(rec, f"Detected on port {port}")
+            elif rec.get("unplugged"):
+                rec["unplugged"] = False
+                if rec["status"] == "unplugged":
+                    rec["status"] = "new"
+                    self.log(rec, f"Plugged back in on {port} - resuming at step {rec['step'] + 1}")
             new_ip = nb["ip"] if usable_ip(nb["ip"]) else ""
             if new_ip and new_ip != rec["ip"]:
                 if not usable_ip(rec["ip"]):
@@ -791,7 +858,7 @@ class Engine:
             t = self.workers.get(rec["id"])
             if t and t.is_alive():
                 return False
-            rec["abort"] = False
+            rec["abort"], rec["abort_reason"] = False, ""
             rec["steps"] = self.build_steps()
             rec["status"] = "working"
             t = threading.Thread(target=self._worker, args=(rec["id"],), daemon=True)
@@ -934,6 +1001,8 @@ class Engine:
             s = self.settings
             self.log(rec, f"Power-cycling port(s) {', '.join(ports)} through the switch to clear the stuck swarm",
                      status="rebooting")
+            for p in ports:
+                self.pc_until[p] = time.time() + s["power_off_seconds"] + 180
             sh = self.switch_shell()
 
             def send(tmpl, port):
@@ -1130,7 +1199,10 @@ class Engine:
             rec["in_instant"] = False
             self.log(rec, "DONE - unplug this AP and connect the next one", status="done")
         except Aborted:
-            self.log(rec, "Stopped by user", status="paused")
+            if rec.get("abort_reason") == "unplugged":
+                self.log(rec, "Stopped: AP was unplugged", status="unplugged")
+            else:
+                self.log(rec, "Stopped by user", status="paused")
         except (AuthFailed, NoRetry) as e:
             self.log(rec, f"FAILED: {e}", status="error")
         except Exception as e:
@@ -1245,6 +1317,7 @@ class Engine:
             return {"running": self.running, "settings": self.public_settings(), "problems": self.problems(),
                     "switch": {k: v for k, v in self.switch.items() if k != "raw"}, "ports": self.ports_view,
                     "records": recs, "events": self.events[-60:], "serial_count": len(self.serials),
+                    "power": self.port_power,
                     "steps": self.build_steps()}
 
     def export_csv(self):

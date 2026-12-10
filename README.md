@@ -21,6 +21,17 @@ If a step fails, it waits and tries again, up to *Attempts per step*. Steps that
 
 The one step it never repeats on its own is `convert-aos-ap`. If it can't see the reboot after that command, the AP is marked as failed with a note to check the controller. If the AP is there, press **Mark done**.
 
+## Swapping APs
+
+Each poll also runs `show power inline` on the switch. Power stays on while an AP reboots, so a port with no power means the AP was unplugged.
+
+- **When an AP finishes**, its port card says "Done — swap in the next AP". Once you unplug it, the card says **Empty — plug in the next AP** and shows the last AP's result.
+- **When you plug in a new AP**, the card shows **AP plugged in — booting**. The job starts on its own once the AP shows up in LLDP.
+- **If you unplug an AP before it finishes**, its job stops and it's marked **Unplugged**. Plug the same AP back in, on any watched port, and it carries on from the same step.
+- **Swapping APs quickly** also works. A different AP showing up on the port counts as the previous one being unplugged.
+
+If your switch uses a different command, change it in the settings. If you leave the command empty, the program detects swaps by MAC address only.
+
 ## Instant swarms
 
 Instant APs on the same network automatically join into one swarm. A swarm can block `convert-aos-ap` with "Image/drt upgrade or sync is in process". The program handles this in two ways. Both can be turned off under *Instant swarms* in the settings.

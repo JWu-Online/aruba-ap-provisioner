@@ -12,6 +12,7 @@ In the provisioner set AP SSH port = 2200.
 """
 import socket
 import threading
+import os
 import re
 import time
 
@@ -50,6 +51,7 @@ class Device:
         threading.Thread(target=self.listen, daemon=True).start()
 
     def set_power(self, on):
+        self.poe = on
         if on:
             print(f"[{self.name}] PoE ON - booting")
             self.down_until = time.time() + REBOOT
@@ -167,6 +169,8 @@ class Switch(Device):
                         "Time remaining: 95 seconds", "System Capabilities: B,R", "Enabled Capabilities: B,R",
                         "Management Addresses:", "    IP: 10.0.2.1", ""]
             for ap in self.aps:
+                if not ap.plugged or not ap.poe:
+                    continue
                 if want and want != ap.swport:
                     continue
                 n += 1
@@ -191,6 +195,16 @@ class Switch(Device):
                     ap.set_power(line.endswith("auto"))
         elif line in ("end", "exit"):
             self.mode = ""
+        elif line == "show power inline":
+            out = ["", "Interface Admin  Oper       Power   Device              Class Max",
+                   "                            (Watts)",
+                   "--------- ------ ---------- ------- ------------------- ----- ----"]
+            for n in range(1, 5):
+                port = f"Gi1/0/{n}"
+                on = any(a.swport == port and a.plugged and a.poe for a in self.aps)
+                out.append(f"{port:<9} auto   {'on' if on else 'off':<10} {'22.8' if on else '0.0':<7} "
+                           f"{'Ieee PD' if on else 'n/a':<19} {'4' if on else 'n/a':<5} 30.0")
+            ch.send("\r\n".join(out) + "\r\n")
         elif line in ("no page", "terminal length 0"):
             pass
         else:
@@ -205,6 +219,7 @@ class AP(Device):
         self.version, self.password, self.pending_pw = "10.4.1.0", serial, None
         self.mode, self.converted = "", False
         self.stuck_on_instant, self.stuck = False, False
+        self.plugged, self.poe = True, True
         super().__init__(ip, 2200, mac)
 
     def check(self, u, p):
@@ -362,8 +377,35 @@ if __name__ == "__main__":
     Switch(aps)
     TelnetSwitch(aps)
     print("Fake lab running. Switch SSH 127.0.0.1:2222 / telnet 127.0.0.1:2323 (sw/sw). APs on .11 and .12 port 2200. Ctrl+C to stop.")
+    print("Swap APs by writing lines to lab_control.txt:  unplug Gi1/0/1  |  plug <mac>  |  new Gi1/0/1")
+    ctl, tick, made = "lab_control.txt", 0, 0
     while True:
-        time.sleep(5)
+        time.sleep(1)
+        tick += 1
+        if os.path.exists(ctl):
+            cmds = open(ctl).read().split("\n")
+            os.remove(ctl)
+            for c in [c.split() for c in cmds if c.strip()]:
+                if c[0] == "unplug":
+                    for ap in aps:
+                        if ap.swport == c[1] and ap.plugged:
+                            ap.set_power(False)
+                            ap.plugged = False
+                            print(f"[lab] unplugged {ap.mac} from {c[1]}")
+                elif c[0] == "plug":
+                    for ap in aps:
+                        if ap.mac == c[1]:
+                            ap.plugged = True
+                            ap.set_power(True)
+                            print(f"[lab] plugged {ap.mac} back into {ap.swport}")
+                elif c[0] == "new":
+                    made += 1
+                    n = 2 + made
+                    ap = AP(f"127.0.0.{10 + n}", c[1], f"f0:5c:19:aa:00:{n:02x}", f"CNK1AA{n:04d}", True)
+                    aps.append(ap)
+                    print(f"[lab] new AP {ap.mac} ({ap.ip}) plugged into {c[1]}")
+        if tick % 5:
+            continue
         for ap in aps:
             print(f"  {ap.mac}: version={ap.version} pw={'serial' if ap.password == ap.serial else 'NEW'} "
                   f"converted={ap.converted} {'DOWN' if time.time() < ap.down_until else 'up'}")
