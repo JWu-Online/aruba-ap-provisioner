@@ -277,6 +277,10 @@ class AP(Device):
             self.reboot()
         elif line == "configure terminal":
             self.mode = "(config)"
+        elif line.startswith("hash-mgmt-user admin password cleartext ") and self.mode:
+            self.pending_pw = line.split()[4]
+        elif line.startswith("mgmt-user admin ") and self.mode and self.version.startswith("8."):
+            pass  # Instant 8.13 ignores the old command (it complains at commit apply)
         elif line.startswith("mgmt-user admin ") and self.mode:
             self.pending_pw = line.split(None, 2)[2]
         elif line == "end":
@@ -288,6 +292,9 @@ class AP(Device):
                 ch.send("committing configuration...\r\nconfiguration committed.\r\n")
                 time.sleep(1)
                 self.reboot()  # the annoying part
+            elif self.version.startswith("8."):
+                ch.send("please use 'hash-mgmt-user <user> passsword cleartext <password> [usertype <usertype>]' "
+                        "command.\r\n")
         elif line == "show upgrade":
             ch.send("Image Upgrade Progress\r\n----------------------\r\nMac  IP  AP Class  Status  Image Info\r\n"
                     f"{self.mac}  {self.ip}  Aquila  image-ok  image file\r\n")
