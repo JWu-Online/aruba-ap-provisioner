@@ -931,6 +931,12 @@ class Engine:
                 out, closed = sh.run(cmd, 120)
                 if out:
                     self.log(rec, "AP said: " + " | ".join(out.splitlines()[-6:]))
+                if not closed and BUSY.search(out):
+                    # Record what the AP is busy with (it suggests this command itself).
+                    up, _ = sh.run("show upgrade", 30)
+                    lines = [ln.strip() for ln in up.splitlines() if ln.strip()]
+                    if lines:
+                        self.log(rec, "show upgrade: " + " | ".join(lines[:12]))
             finally:
                 sh.close()
             if not closed and BUSY.search(out):

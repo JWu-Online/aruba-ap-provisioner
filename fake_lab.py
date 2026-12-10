@@ -240,6 +240,9 @@ class AP(Device):
                 ch.send("committing configuration...\r\nconfiguration committed.\r\n")
                 time.sleep(1)
                 self.reboot()  # the annoying part
+        elif line == "show upgrade":
+            ch.send("Image Upgrade Progress\r\n----------------------\r\nMac  IP  AP Class  Status  Image Info\r\n"
+                    f"{self.mac}  {self.ip}  Aquila  image-ok  image file\r\n")
         elif line.startswith("convert-aos-ap cap ") and time.time() < self.down_until + 30:
             # Real APs refuse for a while after booting Instant while they sync.
             ch.send("Image/drt upgrade or sync is in process.Could not convert now.\r\n")
