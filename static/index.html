@@ -222,6 +222,13 @@
       <tbody id="rows"></tbody>
     </table>
     <div id="emptyMsg" class="help" style="padding:10px 0">No APs yet. Fill in the settings, press <b>Start</b>, and plug an AP into the port.</div>
+    <details id="history" style="margin-top:12px; display:none">
+      <summary><b>History</b> — <span id="histCount"></span> AP(s) that were swapped out</summary>
+      <table>
+        <thead><tr><th>Port</th><th>MAC / IP</th><th>Serial</th><th>Progress</th><th>Status</th><th></th></tr></thead>
+        <tbody id="histRows"></tbody>
+      </table>
+    </details>
   </div>
   <div class="card">
     <h2>Activity</h2>
@@ -408,10 +415,13 @@ function render(st){
       <div>${big}</div></div>`; }).join("") : `<div class="help">Enter the port(s) in switch settings.</div>`;
 
   // table
-  $("emptyMsg").style.display = R.length ? "none" : "";
   R.sort((a,b)=> (b.updated||"").localeCompare(a.updated||""));
+  const cur = R.filter(r=>!r.archived), hist = R.filter(r=>r.archived);
+  $("emptyMsg").style.display = cur.length ? "none" : "";
+  $("history").style.display = hist.length ? "" : "none";
+  $("histCount").textContent = hist.length;
   window._recs = {};
-  $("rows").innerHTML = R.map(r=>{
+  const row = r=>{
     window._recs[r.id] = r;
     const pct = r.total ? Math.round(100 * Math.min(r.step, r.total) / r.total) : 0;
     const id = esc(r.id);
@@ -431,7 +441,9 @@ function render(st){
         ${r.version?`<div class="help">running ${esc(r.version)}</div>`:""}</td>
       <td><span class="pill s-${esc(r.status)}">${esc(LABEL[r.status]||r.status)}</span><div class="msg">${esc(r.msg)}</div><div class="help">${esc(r.updated||"")}</div></td>
       <td class="actions">${acts}</td></tr>`;
-  }).join("");
+  };
+  $("rows").innerHTML = cur.map(row).join("");
+  $("histRows").innerHTML = hist.map(row).join("");
 
   // beeps on transitions
   R.forEach(r=>{ const prev = lastStatus[r.id];

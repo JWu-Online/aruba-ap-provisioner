@@ -29,6 +29,7 @@ Each poll also runs `show power inline` on the switch. Power stays on while an A
 - **When you plug in a new AP**, the card shows **AP plugged in — booting**. The job starts on its own once the AP shows up in LLDP.
 - **If you unplug an AP before it finishes**, its job stops and it's marked **Unplugged**. Plug the same AP back in, on any watched port, and it carries on from the same step.
 - **Swapping APs quickly** also works. A different AP showing up on the port counts as the previous one being unplugged.
+- **The table shows one AP per port.** When a new AP shows up on a port, the previous ones move to a collapsed **History** section under the table. They keep their logs and still count in the totals and the CSV export. Plugging an AP from History back in moves it back.
 
 If your switch uses a different command, change it in the settings. If you leave the command empty, the program detects swaps by MAC address only.
 

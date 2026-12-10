@@ -810,14 +810,22 @@ class Engine:
     def on_neighbor(self, port, nb):
         with self.lock:
             # A different AP on this port means the previous one was unplugged.
+            # Older entries for this port move to History so the table shows one AP per port.
             for r in list(self.records.values()):
-                if r.get("port") == port and r["mac"] != nb["mac"] and not r.get("unplugged"):
-                    self._mark_unplugged(r, port)
+                if r.get("port") == port and r["mac"] != nb["mac"]:
+                    if not r.get("unplugged"):
+                        self._mark_unplugged(r, port)
+                    if not r.get("archived"):
+                        r["archived"] = True
+                        self.log(r, f"Replaced on {port} by {nb['mac']} - moved to History")
             rec = self.records.get(nb["mac"])
             if not rec:
                 rec = self.new_record(nb["mac"], port=port)
                 self.log(rec, f"Detected on port {port}")
-            elif rec.get("unplugged"):
+            if rec.get("archived"):
+                rec["archived"] = False
+                self.log(rec, f"Back on {port} - moved out of History")
+            if rec.get("unplugged"):
                 rec["unplugged"] = False
                 if rec["status"] == "unplugged":
                     rec["status"] = "new"
