@@ -59,6 +59,7 @@ DEFAULT_SETTINGS = {
     "controller_ip": "",
     "convert_command": "convert-aos-ap cap {controller}",
     "wait_after_convert": True,
+    "convert_busy_wait": 1800,
     # timing (seconds)
     "upgrade_cmd_timeout": 1200,
     "down_timeout": 900,
@@ -74,6 +75,8 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]")
 MORE = re.compile(r"(--\s*More\s*--|<--- More --->|Press any key to continue|-- MORE --)", re.I)
 CONFIRM = re.compile(r"(\(y/n\)|\[y/n\]|\(yes/no\)|\[yes/no\]|continue\s*\?)[^\n]{0,20}$", re.I)
 PROMPT = re.compile(r"^[\w\-.:/()@\[\]~ ]{1,80}[#>$]$")
+BUSY = re.compile(r"(in process|in progress|busy|try again later|not convert now|please wait)", re.I)
+REFUSED = re.compile(r"(could not|cannot|can't|not allowed|not supported|aborted)", re.I)
 ERRORS = re.compile(
     r"(error|fail|invalid|not found|unable|refused|denied|incorrect|unknown command|"
     r"unrecognized|bad (url|image)|(?:^|\n)\s*% )", re.I)
@@ -920,16 +923,28 @@ class Engine:
     def step_convert(self, rec):
         ctrl = self.settings["controller_ip"]
         cmd = self.settings["convert_command"].replace("{controller}", ctrl)
-        sh, _ = self.login(rec)
-        try:
-            self.log(rec, f"Running: {cmd}")
-            out, closed = sh.run(cmd, 120)
-            if out:
-                self.log(rec, "AP said: " + " | ".join(out.splitlines()[-6:]))
-            if not closed and ERRORS.search(out):
+        deadline = time.time() + self.settings["convert_busy_wait"]
+        while True:
+            sh, _ = self.login(rec)
+            try:
+                self.log(rec, f"Running: {cmd}")
+                out, closed = sh.run(cmd, 120)
+                if out:
+                    self.log(rec, "AP said: " + " | ".join(out.splitlines()[-6:]))
+            finally:
+                sh.close()
+            if not closed and BUSY.search(out):
+                # e.g. "Image/drt upgrade or sync is in process.Could not convert now."
+                if time.time() > deadline:
+                    raise NoRetry(f"AP was still busy after {self.settings['convert_busy_wait']}s and would not "
+                                  "convert. Press 'Retry' to try again.")
+                self.log(rec, "AP is busy (image/DRT sync after boot) - trying convert again in 60s",
+                         status="waiting")
+                self._sleep(rec, 60)
+                continue
+            if not closed and (ERRORS.search(out) or REFUSED.search(out)):
                 raise StepError("convert-aos-ap reported an error")
-        finally:
-            sh.close()
+            break
         if not self.settings["wait_after_convert"]:
             return
         # Once it joins the controller the AP no longer accepts SSH, so don't wait

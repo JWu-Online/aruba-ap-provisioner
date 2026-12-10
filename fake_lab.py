@@ -240,6 +240,9 @@ class AP(Device):
                 ch.send("committing configuration...\r\nconfiguration committed.\r\n")
                 time.sleep(1)
                 self.reboot()  # the annoying part
+        elif line.startswith("convert-aos-ap cap ") and time.time() < self.down_until + 30:
+            # Real APs refuse for a while after booting Instant while they sync.
+            ch.send("Image/drt upgrade or sync is in process.Could not convert now.\r\n")
         elif line.startswith("convert-aos-ap cap "):
             ch.send("This will reboot the AP. Do you want to continue (y/n)? ")
             ans = self.readline(ch).strip()

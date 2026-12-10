@@ -159,6 +159,8 @@
         <div><label for="max_attempts">Attempts per step</label><input type="number" id="max_attempts"></div>
         <div><label for="boot_grace">Wait after boot (s)</label><input type="number" id="boot_grace"></div>
       </div>
+      <label for="convert_busy_wait">Keep retrying convert while AP is busy syncing (s)</label>
+      <input type="number" id="convert_busy_wait">
     </details>
     <div class="help" style="margin-top:10px">Steps each AP will go through:</div>
     <ol class="stepslist" id="stepsPreview"></ol>
@@ -216,7 +218,7 @@
 const $ = id => document.getElementById(id);
 const FIELDS = ["switch_protocol","switch_host","switch_ssh_port","switch_user","switch_ports","lldp_command","switch_pre_commands",
   "serial_regex","poll_interval","ap_user","ap_ssh_port","upgrade_command","password_commands","controller_ip",
-  "convert_command","upgrade_cmd_timeout","down_timeout","up_timeout","settle_after_password","max_attempts","boot_grace"];
+  "convert_command","upgrade_cmd_timeout","down_timeout","up_timeout","settle_after_password","max_attempts","boot_grace","convert_busy_wait"];
 let loaded = false, lastStatus = {};
 
 function toast(t, bad){ const e=$("toast"); e.textContent=t; e.style.background=bad?"#8c1d22":"#1d2330";
