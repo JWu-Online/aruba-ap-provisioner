@@ -128,18 +128,31 @@ class NoRetry(Exception):
 
 
 # --------------------------------------------------------------------------- SSH
+NEWPW = re.compile(r"(new|confirm|re-?enter|retype|verify|again)[^\n]{0,30}password[^\n]{0,15}[:>]\s*$", re.I)
+OLDPW = re.compile(r"(old|current|existing)[^\n]{0,20}password[^\n]{0,15}[:>]\s*$", re.I)
+
+
 class Shell:
     """Interactive CLI session (Aruba AP / switch CLIs need a real shell)."""
 
-    def __init__(self, host, port, user, password, timeout=20):
+    def __init__(self, host, port, user, password, timeout=20, new_password=None):
         self.host = host
+        self.password, self.new_password, self.changed_pw = password, new_password, False
         sock = socket.create_connection((host, int(port)), timeout=timeout)
         self.t = paramiko.Transport(sock)
         self.t.banner_timeout = 30
         self.t.start_client(timeout=timeout)
 
         def kbd(title, instr, prompts):
-            return [password for _ in prompts]
+            # Some firmware forces a password change during login.
+            out = []
+            for text, _echo in prompts:
+                if new_password and NEWPW.search(text.strip() + ":"):
+                    out.append(new_password)
+                    self.changed_pw = True
+                else:
+                    out.append(password)
+            return out
 
         try:
             try:
@@ -166,7 +179,7 @@ class Shell:
         self.ch.get_pty(width=511, height=1000)
         self.ch.invoke_shell()
         self.ch.settimeout(0.0)
-        self.wait_prompt(30)
+        self.wait_prompt(60)
 
     def _send(self, text):
         self.ch.send(text)
@@ -188,7 +201,7 @@ class Shell:
         return bool(PROMPT.match(last))
 
     def wait_prompt(self, timeout):
-        buf, start, last, nudged = "", time.time(), time.time(), False
+        buf, start, last, nudged, answered = "", time.time(), time.time(), False, 0
         while time.time() - start < timeout:
             d = self._read()
             if d:
@@ -198,16 +211,34 @@ class Shell:
                 if MORE.search(clean[-60:]):
                     self._send(" ")
                 continue
-            if self._closed():
-                raise StepError("session closed during login")
             clean = ANSI.sub("", buf).replace("\r", "")
-            if time.time() - last > 0.5 and self._at_prompt(clean):
-                return
+            if self._closed():
+                raise StepError("session closed during login; AP printed: " + self._tail(clean))
+            if time.time() - last > 0.5:
+                if self._at_prompt(clean):
+                    return
+                tail = clean[-200:]
+                pw_prompt = getattr(self, "new_password", None) and answered < 4
+                if pw_prompt and OLDPW.search(tail):
+                    self._send(self.password + "\n")
+                    answered, buf, last = answered + 1, "", time.time()
+                    continue
+                if pw_prompt and NEWPW.search(tail):
+                    # AP forces a password change on first login: give it the new password.
+                    self._send(self.new_password + "\n")
+                    self.changed_pw = True
+                    answered, buf, last = answered + 1, "", time.time()
+                    continue
             if not nudged and time.time() - start > 5:
                 self._send("\n")
                 nudged = True
             time.sleep(0.05)
-        raise StepError("no CLI prompt after login")
+        raise StepError("no CLI prompt after login; AP printed: " + self._tail(ANSI.sub("", buf).replace("\r", "")))
+
+    @staticmethod
+    def _tail(clean):
+        t = " | ".join(ln.strip() for ln in clean.strip().splitlines() if ln.strip())
+        return repr(t[-300:]) if t else "(nothing)"
 
     def run(self, cmd, timeout=60):
         """Send one command. Returns (output, closed). Pages and answers y/n prompts."""
@@ -265,7 +296,7 @@ LOGIN_BAD = re.compile(r"(incorrect|invalid|fail|denied|bad password|authenticat
 class TelnetShell(Shell):
     """Same interface as Shell, over plain telnet (Python 3.13+ has no telnetlib)."""
 
-    def __init__(self, host, port, user, password, timeout=20):
+    def __init__(self, host, port, user, password, timeout=20, new_password=None):
         self.host = host
         self.sock = socket.create_connection((host, int(port)), timeout=timeout)
         self.sock.setblocking(False)
@@ -802,7 +833,11 @@ class Engine:
             self._check_abort(rec)
             for pw in cands:
                 try:
-                    sh = Shell(rec["ip"], self.settings["ap_ssh_port"], self.settings["ap_user"], pw)
+                    sh = Shell(rec["ip"], self.settings["ap_ssh_port"], self.settings["ap_user"], pw,
+                               new_password=new)
+                    if sh.changed_pw:
+                        self.log(rec, "AP forced a password change at login - set it to the new password")
+                        pw = new
                     rec["pw_changed"] = (pw == new)
                     return sh, pw
                 except AuthFailed as e:

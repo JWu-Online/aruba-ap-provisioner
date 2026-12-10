@@ -185,6 +185,32 @@ class AP(Device):
     def check(self, u, p):
         return u == "admin" and p == self.password
 
+    def session(self, ch):
+        # Mimic firmware that forces a password change on the first login after the downgrade.
+        if self.version.startswith("8.") and self.password == self.serial:
+            ch.send("\r\nYou must change the default password before continuing.\r\nNew password: ")
+            p1 = self.readline_hidden(ch)
+            ch.send("Confirm new password: ")
+            p2 = self.readline_hidden(ch)
+            if not p1 or p1 != p2:
+                ch.send("Passwords do not match.\r\n")
+                return
+            self.password = p1
+            print(f"[{self.mac}] password changed at forced prompt")
+        super().session(ch)
+
+    def readline_hidden(self, ch):
+        buf = ""
+        while True:
+            d = ch.recv(1)
+            if not d:
+                raise EOFError
+            c = d.decode(errors="ignore")
+            if c in "\r\n":
+                ch.send("\r\n")
+                return buf
+            buf += c
+
     def prompt(self):
         return f"{self.mac}{self.mode}# "
 
