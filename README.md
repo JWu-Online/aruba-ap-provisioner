@@ -3,7 +3,7 @@
 A small local web app that takes each Aruba AP through these steps:
 
 1. `upgrade-image <url>`: one step for each firmware URL you enter, in order
-2. Change the admin password (`configure terminal` / `hash-mgmt-user admin password cleartext <pw> usertype admin` / `end` / `commit apply`)
+2. Change the admin password (`configure terminal` / `hash-mgmt-user admin password cleartext <pw>` / `end` / `commit apply`)
 3. `convert-aos-ap cap <controller IP>`
 
 It finds APs by connecting to the switch over telnet (the default) or SSH and running `show lldp neighbors detail` on the port(s) you name. The APs themselves are always reached over SSH. It logs in as `admin` with the serial number as the password.

@@ -278,7 +278,9 @@ class AP(Device):
         elif line == "configure terminal":
             self.mode = "(config)"
         elif line.startswith("hash-mgmt-user admin password cleartext ") and self.mode:
-            self.pending_pw = line.split()[4]
+            self.bad_type = "usertype" in line  # real AP: "Type do not match" at commit apply
+            if not self.bad_type:
+                self.pending_pw = line.split()[4]
         elif line.startswith("mgmt-user admin ") and self.mode and self.version.startswith("8."):
             pass  # Instant 8.13 ignores the old command (it complains at commit apply)
         elif line.startswith("mgmt-user admin ") and self.mode:
@@ -286,6 +288,10 @@ class AP(Device):
         elif line == "end":
             self.mode = ""
         elif line == "commit apply":
+            if getattr(self, "bad_type", False):
+                self.bad_type = False
+                ch.send("Type do not match\r\n")
+                return
             if self.pending_pw:
                 self.password = self.pending_pw
                 self.nag = False

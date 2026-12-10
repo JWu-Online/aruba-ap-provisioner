@@ -55,7 +55,7 @@ DEFAULT_SETTINGS = {
     "ap_ssh_port": 22,
     "images": [{"url": "", "version": ""}, {"url": "", "version": ""}],
     "upgrade_command": "upgrade-image {url}",
-    "password_commands": "configure terminal\nhash-mgmt-user admin password cleartext {password} usertype admin\nend\ncommit apply",
+    "password_commands": "configure terminal\nhash-mgmt-user admin password cleartext {password}\nend\ncommit apply",
     "controller_ip": "",
     "convert_command": "convert-aos-ap cap {controller}",
     "wait_after_convert": True,
@@ -77,7 +77,10 @@ DEFAULT_SETTINGS = {
     "boot_grace": 15,
     "max_attempts": 3,
 }
-OLD_PASSWORD_COMMANDS = "configure terminal\nmgmt-user admin {password}\nend\ncommit apply"
+OLD_PASSWORD_COMMANDS = (
+    "configure terminal\nmgmt-user admin {password}\nend\ncommit apply",
+    "configure terminal\nhash-mgmt-user admin password cleartext {password} usertype admin\nend\ncommit apply",
+)
 SECRET_KEYS = ("switch_password", "new_password")
 ACTIVE = ("working", "waiting", "rebooting", "queued")
 
@@ -90,7 +93,7 @@ BUSY = re.compile(r"(in process|in progress|busy|try again later|not convert now
 REFUSED = re.compile(r"(could not|cannot|can't|not allowed|not supported|aborted)", re.I)
 ERRORS = re.compile(
     r"(error|fail|invalid|not found|unable|refused|denied|incorrect|unknown command|"
-    r"unrecognized|bad (url|image)|please use '|(?:^|\n)\s*% )", re.I)
+    r"unrecognized|bad (url|image)|please use '|type do not match|(?:^|\n)\s*% )", re.I)
 IPV4 = re.compile(r"\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b")
 MAC_ANY = re.compile(
     r"([0-9a-f]{2}(?:[:\- ][0-9a-f]{2}){5}|[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}|\b[0-9a-f]{12}\b)", re.I)
@@ -543,7 +546,7 @@ class Engine:
         self.settings = dict(DEFAULT_SETTINGS)
         self.settings.update(self._load(SETTINGS_FILE, {}))
         # Instant 8.13 ignores "mgmt-user"; move saved settings off the old default.
-        if self.settings.get("password_commands", "").replace("\r", "") == OLD_PASSWORD_COMMANDS:
+        if self.settings.get("password_commands", "").replace("\r", "").strip() in OLD_PASSWORD_COMMANDS:
             self.settings["password_commands"] = DEFAULT_SETTINGS["password_commands"]
         self.secrets = {k: "" for k in SECRET_KEYS}
         self.records = self._load(STATE_FILE, {})
