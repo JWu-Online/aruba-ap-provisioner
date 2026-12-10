@@ -60,6 +60,13 @@ DEFAULT_SETTINGS = {
     "convert_command": "convert-aos-ap cap {controller}",
     "wait_after_convert": True,
     "convert_busy_wait": 1800,
+    # swarm avoidance / recovery
+    "one_instant_at_a_time": True,
+    "auto_power_cycle": True,
+    "stuck_after": 600,
+    "power_off_seconds": 10,
+    "power_off_commands": "configure terminal\ninterface {port}\npower inline never\nend",
+    "power_on_commands": "configure terminal\ninterface {port}\npower inline auto\nend",
     # timing (seconds)
     "upgrade_cmd_timeout": 1200,
     "down_timeout": 900,
@@ -69,7 +76,7 @@ DEFAULT_SETTINGS = {
     "max_attempts": 3,
 }
 SECRET_KEYS = ("switch_password", "new_password")
-ACTIVE = ("working", "waiting", "rebooting")
+ACTIVE = ("working", "waiting", "rebooting", "queued")
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]")
 MORE = re.compile(r"(--\s*More\s*--|<--- More --->|Press any key to continue|-- MORE --)", re.I)
@@ -532,6 +539,9 @@ class Engine:
         self.events = []
         self.workers = {}
         self._poll_now = threading.Event()
+        self.gate_lock = threading.Lock()
+        self.pc_lock = threading.Lock()
+        self.last_power_cycle = 0.0
         threading.Thread(target=self._poll_loop, daemon=True).start()
 
     # ---- persistence
@@ -613,7 +623,8 @@ class Engine:
                         v = [{"url": (i.get("url") or "").strip(),
                               "version": (i.get("version") or "").strip()} for i in v]
                     elif isinstance(v, str):
-                        v = v.strip() if k not in ("password_commands", "switch_pre_commands") else v
+                        v = v.strip() if k not in ("password_commands", "switch_pre_commands",
+                                                   "power_off_commands", "power_on_commands") else v
                     self.settings[k] = v
             self.save_settings()
 
@@ -642,17 +653,26 @@ class Engine:
         return [p.strip() for p in re.split(r"[,\s]+", self.settings["switch_ports"]) if p.strip()]
 
     # ---- switch polling
-    def query_switch(self):
+    def switch_shell(self):
         s = self.settings
         if not s["switch_host"]:
             raise StepError("Switch IP is not set")
         cls = TelnetShell if s["switch_protocol"] == "telnet" else Shell
         sh = cls(s["switch_host"], s["switch_ssh_port"], s["switch_user"], self.secrets["switch_password"])
-        raw, found = [], []
         try:
             for c in s["switch_pre_commands"].splitlines():
                 if c.strip():
                     sh.run(c.strip(), 15)
+        except Exception:
+            sh.close()
+            raise
+        return sh
+
+    def query_switch(self):
+        s = self.settings
+        sh = self.switch_shell()
+        raw, found = [], []
+        try:
             tmpl = s["lldp_command"]
             if "{port}" in tmpl:
                 for p in self.ports():
@@ -855,10 +875,97 @@ class Engine:
 
     def show_version(self, sh, rec):
         out, _ = sh.run("show version", 30)
-        m = re.search(r"Version\s+([\d.]+(?:_\d+)?)", out)
+        m = re.search(r"Version[:\s]+([\d.]+(?:_\d+)?)", out)
         if m:
             rec["version"] = m.group(1)
+            if rec["version"].startswith("8."):
+                rec["in_instant"] = True
         return out
+
+    # ---- swarm avoidance: one AP on Instant at a time
+    @staticmethod
+    def instant_index(steps):
+        for i, st in enumerate(steps):
+            if st["kind"] == "upgrade" and ("instant" in st["url"].lower() or st["version"].startswith("8.")):
+                return i
+        return None
+
+    def _seen_recently(self, r, secs=600):
+        try:
+            t = datetime.strptime(r.get("last_seen") or "", "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return False
+        return (datetime.now() - t).total_seconds() < secs
+
+    def _instant_blocker(self, rec):
+        watched = self.ports()
+        for r in self.records.values():
+            if r is rec or not r.get("in_instant") or r["status"] == "done":
+                continue
+            if self._alive(r["id"]) or (r.get("port") in watched and self._seen_recently(r)):
+                return r
+        return None
+
+    def wait_instant_gate(self, rec):
+        announced = None
+        while True:
+            self._check_abort(rec)
+            with self.gate_lock:
+                blocker = self._instant_blocker(rec)
+                if not blocker:
+                    rec["in_instant"] = True
+                    if announced:
+                        self.log(rec, "Instant slot is free - continuing", status="working")
+                    return
+            if blocker["id"] != announced:
+                announced = blocker["id"]
+                self.log(rec, f"Queued: AP {blocker['mac'] or blocker['ip']} on {blocker['port']} is on Instant. "
+                              "Only one AP at a time goes onto Instant so they can't form a swarm "
+                              "(if that AP is finished or broken, unplug it or press Mark done / Remove on it)",
+                         status="queued")
+            time.sleep(5)
+
+    # ---- swarm recovery: power-cycle stuck APs through switch PoE
+    def power_cycle(self, rec, ports):
+        with self.pc_lock:
+            if time.time() - self.last_power_cycle < 300:
+                self.log(rec, "Skipping power-cycle: one was already done in the last 5 minutes")
+                return False
+            s = self.settings
+            self.log(rec, f"Power-cycling port(s) {', '.join(ports)} through the switch to clear the stuck swarm",
+                     status="rebooting")
+            sh = self.switch_shell()
+
+            def send(tmpl, port):
+                for line in tmpl.splitlines():
+                    if line.strip():
+                        out, _ = sh.run(line.strip().replace("{port}", port), 20)
+                        if re.search(r"(?m)^\s*%|invalid input|unknown command", out, re.I):
+                            self.log(rec, f"Switch rejected '{line.strip().replace('{port}', port)}': "
+                                          f"{out.strip()[-150:]}")
+
+            try:
+                try:
+                    for p in ports:
+                        send(s["power_off_commands"], p)
+                    time.sleep(max(3, s["power_off_seconds"]))
+                finally:
+                    for p in ports:  # always turn power back on
+                        send(s["power_on_commands"], p)
+            finally:
+                sh.close()
+            self.last_power_cycle = time.time()
+            self.event(f"Power-cycled {', '.join(ports)} to clear a stuck Instant swarm")
+            return True
+
+    def swarm_ports(self, rec, show_upgrade_out):
+        macs = {norm_mac(m) for m in MAC_ANY.findall(show_upgrade_out)}
+        watched = self.ports()
+        ports = {rec["port"]} if rec.get("port") in watched else set()
+        for r in self.records.values():
+            if r["mac"] in macs and r.get("port") in watched and r["status"] != "done":
+                ports.add(r["port"])
+        return sorted(ports)
 
     def step_upgrade(self, rec, st):
         sh, _ = self.login(rec)
@@ -924,7 +1031,10 @@ class Engine:
         ctrl = self.settings["controller_ip"]
         cmd = self.settings["convert_command"].replace("{controller}", ctrl)
         deadline = time.time() + self.settings["convert_busy_wait"]
+        busy_since, cycles = None, 0
         while True:
+            self.wait_up(rec)
+            up = ""
             sh, _ = self.login(rec)
             try:
                 self.log(rec, f"Running: {cmd}")
@@ -936,11 +1046,24 @@ class Engine:
                     up, _ = sh.run("show upgrade", 30)
                     lines = [ln.strip() for ln in up.splitlines() if ln.strip()]
                     if lines:
-                        self.log(rec, "show upgrade: " + " | ".join(lines[:12]))
+                        self.log(rec, "show upgrade: " + " | ".join(lines[:16]))
             finally:
                 sh.close()
             if not closed and BUSY.search(out):
                 # e.g. "Image/drt upgrade or sync is in process.Could not convert now."
+                busy_since = busy_since or time.time()
+                stuck_for = time.time() - busy_since
+                if (self.settings["auto_power_cycle"] and cycles < 2
+                        and stuck_for >= self.settings["stuck_after"]):
+                    ports = self.swarm_ports(rec, up)
+                    if not ports:
+                        self.log(rec, "Swarm looks stuck but this AP's port isn't a watched port, "
+                                      "so it can't be power-cycled automatically")
+                    elif self.power_cycle(rec, ports):
+                        cycles += 1
+                        busy_since = None
+                        deadline = time.time() + self.settings["convert_busy_wait"]
+                        continue
                 if time.time() > deadline:
                     raise NoRetry(f"AP was still busy after {self.settings['convert_busy_wait']}s and would not "
                                   "convert. Press 'Retry' to try again.")
@@ -967,6 +1090,7 @@ class Engine:
     def _worker(self, rid):
         rec = self.records[rid]
         steps = rec["steps"]
+        crit = self.instant_index(steps)
         try:
             self.log(rec, f"Starting at step {rec['step'] + 1}/{len(steps)}", status="working")
             while rec["step"] < len(steps):
@@ -975,6 +1099,9 @@ class Engine:
                     self.log(rec, "Paused (global pause)", status="paused")
                     return
                 self._check_abort(rec)
+                if (self.settings["one_instant_at_a_time"] and crit is not None
+                        and rec["step"] >= crit and not rec.get("in_instant")):
+                    self.wait_instant_gate(rec)
                 self.log(rec, f"Step {rec['step'] + 1}/{len(steps)}: {st['label']}", status="working")
                 try:
                     self.wait_up(rec)
@@ -1000,6 +1127,7 @@ class Engine:
                     self.log(rec, f"Attempt {rec['attempts']} hit a problem ({detail}); retrying", status="waiting")
                     self._sleep(rec, 10)
             rec["finished"] = now()
+            rec["in_instant"] = False
             self.log(rec, "DONE - unplug this AP and connect the next one", status="done")
         except Aborted:
             self.log(rec, "Stopped by user", status="paused")
@@ -1036,7 +1164,7 @@ class Engine:
             elif action == "restart":
                 if self._alive(rid):
                     return "Stop it first"
-                rec.update(step=0, attempts=0, status="new", finished="")
+                rec.update(step=0, attempts=0, status="new", finished="", in_instant=False)
                 self.log(rec, "Reset to step 1")
                 self.try_start(rec)
             elif action == "stop":
@@ -1046,6 +1174,7 @@ class Engine:
             elif action == "done":
                 if self._alive(rid):
                     return "Stop it first"
+                rec["in_instant"] = False
                 self.log(rec, "Marked done by user", status="done")
             elif action == "forget":
                 if self._alive(rid):

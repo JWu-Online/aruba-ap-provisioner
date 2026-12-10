@@ -38,7 +38,7 @@
   .pill { display:inline-block; padding:2px 9px; border-radius:99px; font-size:12px; font-weight:600; white-space:nowrap; }
   .s-done { background:#dcf3e3; color:var(--ok); } .s-error { background:#fbe0e1; color:var(--err); }
   .s-working,.s-waiting,.s-rebooting { background:#e1ebfb; color:var(--info); }
-  .s-paused,.s-blocked,.s-needs_info,.s-new { background:#fdeed6; color:var(--warn); }
+  .s-paused,.s-blocked,.s-needs_info,.s-new,.s-queued { background:#fdeed6; color:var(--warn); }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th { text-align:left; color:var(--mute); font-weight:600; border-bottom:1px solid var(--line); padding:6px; font-size:12px; }
   td { border-bottom:1px solid var(--line); padding:7px 6px; vertical-align:top; }
@@ -162,6 +162,25 @@
       <label for="convert_busy_wait">Keep retrying convert while AP is busy syncing (s)</label>
       <input type="number" id="convert_busy_wait">
     </details>
+    <details>
+      <summary>Instant swarms (several APs on Instant at once)</summary>
+      <label><input type="checkbox" id="one_instant_at_a_time"> Only one AP on Instant at a time</label>
+      <div class="help">Instant APs on the same network join into one swarm, and the swarm can block
+        <code>convert-aos-ap</code> ("sync is in process"). With this on, AOS-10 steps still run in parallel,
+        but an AP waits before its Instant firmware step until no other AP on the watched ports is on Instant.</div>
+      <label><input type="checkbox" id="auto_power_cycle"> Power-cycle a stuck swarm through the switch</label>
+      <div class="help">If convert is refused as busy for longer than the time below, the program turns PoE off
+        and on for every swarm member it detected on a watched port (at most twice per AP, once per 5 minutes).</div>
+      <div class="row">
+        <div><label for="stuck_after">Treat as stuck after (s)</label><input type="number" id="stuck_after"></div>
+        <div><label for="power_off_seconds">PoE off for (s)</label><input type="number" id="power_off_seconds"></div>
+      </div>
+      <label for="power_off_commands">Switch commands to turn PoE off (one per line)</label>
+      <textarea id="power_off_commands" rows="4"></textarea>
+      <label for="power_on_commands">Switch commands to turn PoE back on</label>
+      <textarea id="power_on_commands" rows="4"></textarea>
+      <div class="help"><code>{port}</code> is replaced with the AP's port.</div>
+    </details>
     <div class="help" style="margin-top:10px">Steps each AP will go through:</div>
     <ol class="stepslist" id="stepsPreview"></ol>
     <div class="btns"><button class="primary" id="btnSave">Save settings</button></div>
@@ -218,7 +237,7 @@
 const $ = id => document.getElementById(id);
 const FIELDS = ["switch_protocol","switch_host","switch_ssh_port","switch_user","switch_ports","lldp_command","switch_pre_commands",
   "serial_regex","poll_interval","ap_user","ap_ssh_port","upgrade_command","password_commands","controller_ip",
-  "convert_command","upgrade_cmd_timeout","down_timeout","up_timeout","settle_after_password","max_attempts","boot_grace","convert_busy_wait"];
+  "convert_command","upgrade_cmd_timeout","down_timeout","up_timeout","settle_after_password","max_attempts","boot_grace","convert_busy_wait","stuck_after","power_off_seconds","power_off_commands","power_on_commands"];
 let loaded = false, lastStatus = {};
 
 function toast(t, bad){ const e=$("toast"); e.textContent=t; e.style.background=bad?"#8c1d22":"#1d2330";
@@ -263,6 +282,8 @@ $("switch_protocol").addEventListener("change", e=>{ const p = $("switch_ssh_por
 function fillForm(s){
   FIELDS.forEach(k=>{ if ($(k)) $(k).value = s[k] ?? ""; });
   $("wait_after_convert").checked = !!s.wait_after_convert;
+  $("one_instant_at_a_time").checked = !!s.one_instant_at_a_time;
+  $("auto_power_cycle").checked = !!s.auto_power_cycle;
   $("images").innerHTML = ""; (s.images&&s.images.length?s.images:[{url:"",version:""}]).forEach((im,i)=>{
     const r = imgRow(i, im); $("images").appendChild(r);
     if (im.version) r.querySelector(".ver").dataset.manual = "1";
@@ -280,6 +301,8 @@ function collect(){
   if (ip && !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) throw new Error("Controller IP doesn't look like an IP address");
   const d = {}; FIELDS.forEach(k=>d[k] = $(k).value);
   d.wait_after_convert = $("wait_after_convert").checked;
+  d.one_instant_at_a_time = $("one_instant_at_a_time").checked;
+  d.auto_power_cycle = $("auto_power_cycle").checked;
   d.images = images();
   d.switch_password = $("switch_password").value; d.new_password = p1;
   return d;
@@ -334,7 +357,7 @@ function beep(good){ if (!$("beep").checked) return; try{ audio = audio || new A
   const o = audio.createOscillator(), g = audio.createGain(); o.connect(g); g.connect(audio.destination);
   o.frequency.value = good?880:220; g.gain.value=.15; o.start(); o.stop(audio.currentTime + (good?.25:.6)); }catch(e){} }
 
-const LABEL = {new:"Queued", needs_info:"Needs info", blocked:"Blocked", working:"Working", waiting:"Waiting",
+const LABEL = {queued:"Waiting turn", new:"Queued", needs_info:"Needs info", blocked:"Blocked", working:"Working", waiting:"Waiting",
   rebooting:"Rebooting", paused:"Paused", error:"Error", done:"Done"};
 
 function render(st){
@@ -344,7 +367,7 @@ function render(st){
   $("runstate").className = "state " + (st.running ? "run" : "stop");
   const R = st.records;
   $("cDone").textContent = R.filter(r=>r.status==="done").length;
-  $("cWork").textContent = R.filter(r=>["working","waiting","rebooting"].includes(r.status)).length;
+  $("cWork").textContent = R.filter(r=>["working","waiting","rebooting","queued"].includes(r.status)).length;
   $("cErr").textContent = R.filter(r=>r.status==="error").length;
   $("cAll").textContent = R.length;
   $("serialCount").textContent = st.serial_count ? `${st.serial_count} serial(s) on file.` : "";

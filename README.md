@@ -21,6 +21,13 @@ If a step fails, it waits and tries again, up to *Attempts per step*. Steps that
 
 The one step it never repeats on its own is `convert-aos-ap`. If it can't see the reboot after that command, the AP is marked as failed with a note to check the controller. If the AP is there, press **Mark done**.
 
+## Instant swarms
+
+Instant APs on the same network automatically join into one swarm. A swarm can block `convert-aos-ap` with "Image/drt upgrade or sync is in process". The program handles this in two ways. Both can be turned off under *Instant swarms* in the settings.
+
+- **Only one AP on Instant at a time.** AOS-10 steps still run in parallel. An AP waits, shown as "Waiting turn", before its Instant firmware step until no other AP on the watched ports is on Instant. If an AP that's finished or broken is holding the slot, unplug it or press **Mark done** or **Remove** on it.
+- **Power-cycling a stuck swarm.** If convert keeps being refused as busy for 10 minutes, the program turns PoE off and back on for the swarm members it detected on watched ports. It uses the switch commands in the settings, `power inline never` and `power inline auto` by default. Then it tries convert again. It does this at most twice per AP, and at most once every 5 minutes overall.
+
 ## Run it
 
 Double-click `run.bat`. On first run it installs Python's `paramiko` package. Then open http://127.0.0.1:8080.

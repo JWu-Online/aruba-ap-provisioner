@@ -49,6 +49,20 @@ class Device:
         self.conns = []
         threading.Thread(target=self.listen, daemon=True).start()
 
+    def set_power(self, on):
+        if on:
+            print(f"[{self.name}] PoE ON - booting")
+            self.down_until = time.time() + REBOOT
+            self.stuck = False
+        else:
+            print(f"[{self.name}] PoE OFF")
+            self.down_until = time.time() + 10 ** 9
+            for t in list(self.conns):
+                try:
+                    t.close()
+                except Exception:
+                    pass
+
     def reboot(self):
         print(f"[{self.name}] REBOOTING for {REBOOT}s")
         self.down_until = time.time() + REBOOT
@@ -133,7 +147,7 @@ class Switch(Device):
         return u == "sw" and p == "sw"
 
     def prompt(self):
-        return "lab-sw#"
+        return f"lab-sw{getattr(self, 'mode', '')}#"
 
     def handle(self, ch, line):
         if line.startswith("show lldp neighbors"):
@@ -167,6 +181,16 @@ class Switch(Device):
                         "Auto Negotiation - supported, enabled", "Vlan ID: - not advertised", ""]
             out.append(f"Total entries displayed: {n}")
             ch.send("\r\n".join(out) + "\r\n")
+        elif line == "configure terminal":
+            self.mode = "(config)"
+        elif line.startswith("interface ") and getattr(self, "mode", ""):
+            self.mode, self.iface = "(config-if)", line.split(None, 1)[1]
+        elif line in ("power inline never", "power inline auto") and getattr(self, "mode", "") == "(config-if)":
+            for ap in self.aps:
+                if ap.swport == self.iface:
+                    ap.set_power(line.endswith("auto"))
+        elif line in ("end", "exit"):
+            self.mode = ""
         elif line in ("no page", "terminal length 0"):
             pass
         else:
@@ -180,6 +204,7 @@ class AP(Device):
         self.mac_cisco = f"{h[0:4]}.{h[4:8]}.{h[8:12]}"
         self.version, self.password, self.pending_pw = "10.4.1.0", serial, None
         self.mode, self.converted = "", False
+        self.stuck_on_instant, self.stuck = False, False
         super().__init__(ip, 2200, mac)
 
     def check(self, u, p):
@@ -227,6 +252,8 @@ class AP(Device):
             ch.send("Downloading image... 10% 50% 100%\r\nUpgrading flash... done. Rebooting.\r\n")
             time.sleep(2)
             self.version = m.group(1)
+            if self.version.startswith("8.") and self.stuck_on_instant:
+                self.stuck = True  # swarm sync that never finishes until power-cycled
             self.reboot()
         elif line == "configure terminal":
             self.mode = "(config)"
@@ -243,7 +270,7 @@ class AP(Device):
         elif line == "show upgrade":
             ch.send("Image Upgrade Progress\r\n----------------------\r\nMac  IP  AP Class  Status  Image Info\r\n"
                     f"{self.mac}  {self.ip}  Aquila  image-ok  image file\r\n")
-        elif line.startswith("convert-aos-ap cap ") and time.time() < self.down_until + 30:
+        elif line.startswith("convert-aos-ap cap ") and (time.time() < self.down_until + 30 or self.stuck):
             # Real APs refuse for a while after booting Instant while they sync.
             ch.send("Image/drt upgrade or sync is in process.Could not convert now.\r\n")
         elif line.startswith("convert-aos-ap cap "):
@@ -331,6 +358,7 @@ class TelnetSwitch(Switch):
 if __name__ == "__main__":
     aps = [AP("127.0.0.11", "Gi1/0/1", "f0:5c:19:aa:00:01", "CNK1AA0001", True),
            AP("127.0.0.12", "Gi1/0/2", "f0:5c:19:aa:00:02", "CNK1AA0002", False)]
+    aps[1].stuck_on_instant = True  # AP 2's swarm sync hangs until its PoE is cycled
     Switch(aps)
     TelnetSwitch(aps)
     print("Fake lab running. Switch SSH 127.0.0.1:2222 / telnet 127.0.0.1:2323 (sw/sw). APs on .11 and .12 port 2200. Ctrl+C to stop.")
